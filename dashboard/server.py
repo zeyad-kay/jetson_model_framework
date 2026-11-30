@@ -49,8 +49,8 @@ log = get_logger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 # Files (and folders) whose changes mean the session is still being recorded or processed.
-ACTIVITY_FILES = ("audio/audio.pcm", "video/video.ts", "transcript/transcript.jsonl",
-                  "transcript/segments.json", "extractions/progress.json", "video/wounds")
+ACTIVITY_FILES = ("audio/audio.pcm", "video/video.ts", "transcript/segments.json",
+                  "extractions/progress.json", "video/wounds")
 # What each part of a session writes, and its name on the page. Each is marked complete by a
 # done marker next to it, <path>.done = {"status": "ok", "failed", "abandoned" or "aborted"}
 # (common.io.done_marker): the recordings by the server when recording stops (or "aborted" on

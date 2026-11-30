@@ -4,8 +4,7 @@ from typing import Any, Optional
 from asr_service.reader import PcmReader
 from asr_service.config import Config
 from asr_service.model import Nemotron
-from asr_service.segments import SegmentTracker
-from common.io import TimedTranscriptWriter
+from asr_service.segments import SegmentTracker, SpeakerSegmentTracker
 from common.log import get_logger
 from common.service import WorkerService
 
@@ -21,14 +20,17 @@ class ASRService(WorkerService):
              <session>/audio/audio.pcm, once recorded, which the server appends to as the
              session goes on (16-bit mono PCM): {"samples": float32 array, "final": whether
              they are the last, the rest of the audio, fewer than a chunk}.
-    predict  Nemotron.predict(): the text fragments (tokens) decoded from it,
+    predict  the model's predict(): the text fragments (tokens) decoded from it,
              {"fragments": [(text, seconds)], "seconds": the end of the audio decoded}.
-    save     appends the fragments, timestamped, to <session>/transcript/transcript.jsonl
-             (the transcript is their texts joined as they are), and adds them to
-             segments.json, split at sentence ends and pauses (see SegmentTracker; only
-             closed segments are written).
-    cleanup  (the base's) stops the model's decoding, calls finalize_outputs, which closes
-             transcript.jsonl and writes the last segment to segments.json, and then marks it
+             With diarize, the fragments are stamped with when they
+             were said, and "turns" is who spoke when in the audio the diarizer scored.
+    save     adds the fragments to <session>/transcript/segments.json (only closed
+             segments are written): with diarize, a segment holds
+             speaker turns until it is segment_min_length long and then ends with the turn
+             going on, or at a pause, each word with its speaker (see SpeakerSegmentTracker);
+             without, split at sentence ends and pauses (SegmentTracker).
+    cleanup  (the base's) stops the model's decoding, calls finalize_outputs, which writes
+             the last segment to segments.json, and then marks it
              complete: segments.json.done ({"status": "ok", "failed" or "abandoned"}), even if
              the session failed (its output marker).
 
@@ -43,14 +45,18 @@ class ASRService(WorkerService):
                          abandon_timeout=config.abandon_timeout)
         self.config = config
         # The current session's outputs, set by setup().
-        self._tracker: Optional[SegmentTracker] = None
-        self._timed_writer: Optional[TimedTranscriptWriter] = None
+        self._tracker: Optional[SegmentTracker | SpeakerSegmentTracker] = None
 
     def load_model(self) -> Nemotron:
         cfg = self.config
         model = Nemotron(sampling_rate=cfg.sampling_rate, language=cfg.language,
-                         num_lookahead_tokens=cfg.num_lookahead_tokens)
-        log.info("model ready: %s (%d Hz, %s)", type(model).__name__, model.sampling_rate, model.language)
+                         num_lookahead_tokens=cfg.num_lookahead_tokens, diarize=cfg.diarize,
+                         diarization_mode=cfg.diarization_mode)
+        if cfg.diarize:
+            log.info("model ready: %s (%d Hz, %s, diarization %s: %d ms)", type(model).__name__,
+                     model.sampling_rate, model.language, cfg.diarization_mode, model.diarization_latency_ms)
+        else:
+            log.info("model ready: %s (%d Hz, %s)", type(model).__name__, model.sampling_rate, model.language)
         return model
 
     def output_path(self, session_dir: Path) -> Path:
@@ -61,26 +67,28 @@ class ASRService(WorkerService):
 
     def setup(self, session_dir: Path) -> None:
         transcript_dir = session_dir / "transcript"
-        self._tracker = SegmentTracker(transcript_dir / "segments.json", self.config.segment_pause,
-                                       self.config.segment_min_length, self._model.chunk_seconds)
-        self._timed_writer = TimedTranscriptWriter(transcript_dir / "transcript.jsonl")
-        log.info("transcribing %s, writing %s and %s", session_dir / "audio" / "audio.pcm",
-                 self._timed_writer.path, self._tracker.path)
+        cfg = self.config
+        if cfg.diarize:
+            self._tracker = SpeakerSegmentTracker(transcript_dir / "segments.json", cfg.segment_pause,
+                                                  cfg.segment_min_length, self._model.token_seconds)
+        else:
+            self._tracker = SegmentTracker(transcript_dir / "segments.json", cfg.segment_pause,
+                                           cfg.segment_min_length, self._model.chunk_seconds)
+        log.info("transcribing %s, writing %s", session_dir / "audio" / "audio.pcm", self._tracker.path)
         self._model.start()
 
     def save(self, inputs: dict, outputs: dict[str, Any]) -> None:
         for text, seconds in outputs["fragments"]:
             if text:
                 log.debug("transcribed at %.2fs: %r", seconds, text)
-                self._timed_writer.write(text, seconds)
                 self._tracker.add(text, seconds)
+        if "turns" in outputs:
+            self._tracker.add_turns(outputs["turns"])
         self._tracker.tick(outputs["seconds"])
 
     def finalize_outputs(self) -> None:
-        if self._timed_writer is not None:
-            self._timed_writer.close()
         tracker = self._tracker
-        self._tracker = self._timed_writer = None
+        self._tracker = None
         if tracker is not None:
             # Writes the last segment, even after a failure. Before the output marker, so the
             # extraction service sees every segment before segments.json.done.

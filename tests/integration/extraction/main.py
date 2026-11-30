@@ -37,7 +37,10 @@ intervention's category) and on the value (vital signs, demographics: their numb
 or for sex its words; medications: the dose, each administration's merged state, with
 the quotes of all its actions). Empty items are ignored. Unparseable replies
 and the service's validation errors (invalid items and quotes not found in the
-transcript, both dropped) are reported from its log.
+transcript, both dropped) are reported from its log. The score and those counts are written
+to extractions/metrics.json, next to the extractions: per category and over all of them
+("all"), the counts above with precision, recall, F1, and kind and value agreement, and
+the service's counts under "service". --score writes it too.
 
 Every category is validated by the service (llm_extraction_service/schema.py), so every
 quote is a {"text", "time"} object.
@@ -226,9 +229,10 @@ def same(a: dict, b: dict, fields: tuple[str, ...]) -> bool:
     return value_of(a, fields) == value_of(b, fields)
 
 
-def score(extractions: dict, truth_dir: Path) -> None:
+def score(extractions: dict, truth_dir: Path) -> dict | None:
     """Logs how the extracted items compare with the ground truth in truth_dir (<category>.json each,
-    records like the service's).
+    records like the service's), and returns it as the metrics (see metrics()); None if there
+    is no ground truth.
 
     This counts coverage rather than one-to-one matches: a ground-truth item is found when some
     extracted item overlaps it, and an extracted item is supported when it overlaps some
@@ -236,32 +240,87 @@ def score(extractions: dict, truth_dir: Path) -> None:
     """
     if not any((truth_dir / f"{c}.json").is_file() for c in CATEGORIES):
         log.info(f"score: no ground truth in {truth_dir}")
-        return
+        return None
     truth = load_extractions(truth_dir)
-    log.info(f"score of the extractions against {truth_dir}:")
-    log.info(f"  {'category':<20} {'truth':>5} {'found':>5} {'extr':>5} {'suppd':>5} {'prec':>5} {'recall':>6} {'kind':>5} {'value':>6}")
-    totals = [0, 0, 0, 0]
+    counts = {}
     for c in CATEGORIES:
         t = [it for it in extracted(truth, c) if scorable(it, c)]
         g = [it for it in extracted(extractions, c) if scorable(it, c)]
         pairs = [(it, m) for it in t if (m := best_match(it, g, c)) is not None]
-        supported = sum(best_match(it, t, c) is not None for it in g)
-        same_kind = sum(name(a, c) == name(b, c) for a, b in pairs)
-        same_value = sum(same(a, b, VALUE_FIELDS[c]) for a, b in pairs) if c in VALUE_FIELDS else 0
-        totals = [totals[0] + len(t), totals[1] + len(pairs), totals[2] + len(g), totals[3] + supported]
-        log.info(f"  {c:<20} {len(t):>5} {len(pairs):>5} {len(g):>5} {supported:>5} {ratio(supported, len(g)):>5}"
-                 f" {ratio(len(pairs), len(t)):>6}"
-                 f" {ratio(same_kind, len(pairs)):>5}"
-                 f" {ratio(same_value, len(pairs)) if c in VALUE_FIELDS else '-':>6}")
-    log.info(f"  {'all':<20} {totals[0]:>5} {totals[1]:>5} {totals[2]:>5} {totals[3]:>5}"
-             f" {ratio(totals[3], totals[2]):>5} {ratio(totals[1], totals[0]):>6}")
+        counts[c] = {
+            "truth": len(t),
+            "found": len(pairs),
+            "extracted": len(g),
+            "supported": sum(best_match(it, t, c) is not None for it in g),
+            "same_kind": sum(name(a, c) == name(b, c) for a, b in pairs),
+            "same_value": sum(same(a, b, VALUE_FIELDS[c]) for a, b in pairs) if c in VALUE_FIELDS else None,
+        }
+    result = metrics(counts, truth_dir)
+
+    fmt = lambda v: "-" if v is None else f"{v:.2f}"  # noqa: E731
+    log.info(f"score of the extractions against {truth_dir}:")
+    log.info(f"  {'category':<20} {'truth':>5} {'found':>5} {'extr':>5} {'suppd':>5} {'prec':>5} {'recall':>6} {'f1':>5} {'kind':>5} {'value':>6}")
+    for c, m in [*result["categories"].items(), ("all", result["all"])]:
+        log.info(f"  {c:<20} {m['truth']:>5} {m['found']:>5} {m['extracted']:>5} {m['supported']:>5}"
+                 f" {fmt(m['precision']):>5} {fmt(m['recall']):>6} {fmt(m['f1']):>5}"
+                 f" {fmt(m['kind_agreement']):>5} {fmt(m['value_agreement']):>6}")
     log.info("  (found: truth items some extracted item overlaps; extr: extracted items; suppd: extracted"
              " items that overlap some truth item; prec: suppd / extr, recall: found / truth; kind, value: share of found items"
              " whose best match agrees on the kind (entity; medications: standard name; interventions: category), and on the value)")
+    return result
 
 
-def ratio(n: int, d: int) -> str:
-    return f"{n / d:.2f}" if d else "-"
+COUNTS = ("truth", "found", "extracted", "supported", "same_kind", "same_value")
+
+
+def metrics(counts: dict, truth_dir: Path) -> dict:
+    """The score as written to metrics.json: {"ground_truth", "categories": {category: counts and
+    ratios}, "all": the same over every category}. A ratio with nothing to divide by is None; the
+    value agreement of "all" is over the categories that have a value (VALUE_FIELDS)."""
+    valued = [n for n in counts.values() if n["same_value"] is not None]
+    total = {k: sum(n[k] for n in counts.values()) for k in COUNTS if k != "same_value"}
+    total["same_value"] = sum(n["same_value"] for n in valued)
+    return {
+        "ground_truth": str(truth_dir),
+        "categories": {c: with_ratios(n) for c, n in counts.items()},
+        "all": with_ratios(total, found_with_value=sum(n["found"] for n in valued)),
+    }
+
+
+def with_ratios(n: dict, found_with_value: int | None = None) -> dict:
+    """Counts with their precision, recall, F1, and kind and value agreement."""
+    def div(a, b):
+        return round(a / b, 4) if a is not None and b else None
+    precision, recall = div(n["supported"], n["extracted"]), div(n["found"], n["truth"])
+    # None only when there is nothing on either side; nothing extracted against some truth is 0.
+    p, r = precision or 0.0, recall or 0.0
+    f1 = None if precision is None and recall is None else round(2 * p * r / (p + r), 4) if p + r else 0.0
+    return {
+        **n,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "kind_agreement": div(n["same_kind"], n["found"]),
+        "value_agreement": div(n["same_value"], n["found"] if found_with_value is None else found_with_value),
+    }
+
+
+def service_counts(log_file: Path, session_id: str) -> dict | None:
+    """The service's own count, from its log, of the segments it extracted, the model replies it
+    couldn't parse and its validation errors (invalid items, quotes not found); None if not logged."""
+    for line in harness.session_log(log_file, session_id):
+        m = re.search(r"extracted (\d+) segments \((\d+) unparseable replies, (\d+) validation errors\)", line)
+        if m:
+            return {"segments": int(m.group(1)), "unparseable_replies": int(m.group(2)),
+                    "validation_errors": int(m.group(3))}
+    return None
+
+
+def write_metrics(folder: Path, result: dict | None, service: dict | None) -> None:
+    """Writes the score and the service's counts to folder/metrics.json, next to the extractions."""
+    path = folder / "metrics.json"
+    harness.write_json_atomic(path, {**(result or {}), "service": service})
+    log.info(f"metrics written to {path}")
 
 
 def verify(session_dir: Path, session_id: str, checks: harness.Checks,
@@ -335,14 +394,14 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks,
     checks.check((folder / "extractions.done").is_file(), "extractions.done was created")
 
     # --- the model's answers, against the ground truth (a report, never a failure) ---
-    score(extractions, truth_dir)
+    result = score(extractions, truth_dir)
 
     # --- the service's own count of model replies it couldn't parse ---
-    for line in harness.session_log(log_file, session_id):
-        m = re.search(r"extracted (\d+) segments \((\d+) unparseable replies, (\d+) validation errors\)", line)
-        if m:
-            log.info(f"service log: extracted {m.group(1)} segments, {m.group(2)} unparseable model replies, "
-                     f"{m.group(3)} validation errors (invalid items, quotes not found)")
+    service = service_counts(log_file, session_id)
+    if service:
+        log.info(f"service log: extracted {service['segments']} segments, {service['unparseable_replies']} unparseable"
+                 f" model replies, {service['validation_errors']} validation errors (invalid items, quotes not found)")
+    write_metrics(folder, result, service)
 
 
 def main() -> None:
@@ -354,15 +413,17 @@ def main() -> None:
     parser.add_argument("--ground-truth", type=Path, default=GROUND_TRUTH,
                         help=f"ground truth to score against, one <category>.json of records each (default: {GROUND_TRUTH})")
     parser.add_argument("--score", type=Path, metavar="SESSION_DIR",
-                        help="only score the extractions (SESSION_DIR/extractions/<category>.json) against the ground truth; "
-                             "the service isn't contacted")
+                        help="only score the extractions (SESSION_DIR/extractions/<category>.json) against the ground truth, "
+                             "writing SESSION_DIR/extractions/metrics.json; the service isn't contacted")
     harness.add_common_args(parser, service="llm_extraction_service", log_name="llm_extraction", timeout=1800.0, ffmpeg=False)
     args = parser.parse_args()
     harness.setup_log("llm_extraction_service", args)
 
     if args.score is not None:
-        harness.require_file(args.score / "extractions" / "progress.json")
-        score(load_extractions(args.score / "extractions"), args.ground_truth)
+        folder = args.score / "extractions"
+        harness.require_file(folder / "progress.json")
+        result = score(load_extractions(folder), args.ground_truth)
+        write_metrics(folder, result, service_counts(args.log_file, args.score.name))
         return
 
     segments = load_segments(harness.require_file(args.segments_file))
