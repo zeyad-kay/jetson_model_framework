@@ -86,9 +86,10 @@ class Request:
     body: Body  # empty for a request without one
 
     def limit(self, max_bytes: int) -> None:
-        """Raises HttpError (413) if the body is larger than max_bytes."""
+        """Raises HttpError (413, with max_bytes) if the body is larger than max_bytes."""
         if self.body.length > max_bytes:
-            raise HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"the body holds at most {max_bytes} bytes")
+            raise HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"the body holds at most {max_bytes} bytes",
+                            max_bytes=max_bytes)
 
 
 def whole_number(text: Optional[str], name: str) -> int:
