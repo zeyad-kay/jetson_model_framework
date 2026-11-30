@@ -4,8 +4,8 @@ Creates a session for the ASR service, then decodes
 asr/inputs/audio.mp3 in real time into <session>/audio/audio.pcm (16-bit mono PCM at
 --sampling-rate, as the server records it). When the file has been played
 out it marks it complete (audio.pcm.done), waits for the service to finish, and checks the
-transcript it wrote: transcript.jsonl and segments.json. Against the ground truth in
-asr/ground_truth/segments.json: the transcript (transcript.jsonl's fragments joined) is
+transcript it wrote: segments.json. Against the ground truth in
+asr/ground_truth/segments.json: the transcript (its segments' words) is
 scored, against the reference segments' words, by
 word error rate (WER), which must be at most --max-wer, and segments.json must
 have the same number of segments, each starting and ending within
@@ -84,7 +84,7 @@ def ffmpeg_cmd(ffmpeg: str, audio: Path, sampling_rate: int) -> list[str]:
     ]
 
 
-def reference_text(segments: list[dict]) -> str:
+def segments_text(segments: list[dict]) -> str:
     """The transcript of a segments.json: its segments' words, in order."""
     return " ".join(str(w.get("word") or "") for s in segments for w in s.get("text") or [])
 
@@ -107,20 +107,10 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks, ground_tr
            max_wer: float, segment_tolerance: float) -> None:
     transcript_dir = session_dir / "transcript"
 
-    jsonl = transcript_dir / "transcript.jsonl"
-    entries = []
-    if jsonl.is_file():
-        for line in jsonl.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                entries.append(json.loads(line))
-    checks.check(bool(entries), f"transcript.jsonl has timed entries ({len(entries)})")
-    # The model emits text fragments (tokens), each with its own spacing: joined as they are.
-    text = "".join(str(e.get("text") or "") for e in entries).strip()
-    checks.check(bool(text), f"the transcript has text ({len(text.split())} words)")
-
     segments_path = transcript_dir / "segments.json"
     segments = None
     segments_ok = False
+    text = ""
     if segments_path.is_file():
         segments = json.loads(segments_path.read_text(encoding="utf-8"))
     if checks.check(isinstance(segments, list) and bool(segments),
@@ -128,12 +118,14 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks, ground_tr
         ids = [s.get("segment_id") for s in segments]
         segments_ok = checks.check(ids == list(range(1, len(ids) + 1)), f"segment ids run 1..{len(ids)}")
         checks.check(all(s.get("text") for s in segments), "every segment has words")
+        text = segments_text(segments)
+    checks.check(bool(text), f"the transcript has text ({len(text.split())} words)")
 
     if ground_truth is not None:
         log.info("against the ground truth in %s:", ground_truth)
         reference_segments = json.loads((ground_truth / "segments.json").read_text(encoding="utf-8"))
         if text:
-            reference = normalize(reference_text(reference_segments))
+            reference = normalize(segments_text(reference_segments))
             rate, s, d, n = wer(reference, normalize(text))
             checks.check(rate <= max_wer,
                          f"WER {rate:.1%} <= {max_wer:.1%} "

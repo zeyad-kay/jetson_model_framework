@@ -116,7 +116,7 @@ instructions:
 demographics:
   entities:
     age: the patient's age, a number, with unit "years" (or "months" or "days" for an infant)
-    sex: the patient's sex, "male" or "female", with no unit
+    sex: the patient's sex, "male" or "female", with no unit. The patient's sex might not be explicitly stated but still can be extracted. For example, "His back hurts" would be a male patient and "She fell from the stairs" would be a female patient
     weight: the patient's body weight, a number, with its unit as stated, e.g. "kg" or "lb"
     height: the patient's height, a number, with its unit as stated, e.g. "cm" or "ft"
 

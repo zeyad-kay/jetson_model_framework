@@ -6,32 +6,6 @@ from pathlib import Path
 from typing import Union
 
 
-class TimedTranscriptWriter:
-    """Writes timestamped transcript text as JSON lines: {"t": seconds, "text": ...}.
-
-    t is the position in the audio, in seconds from its start. Each line is
-    flushed immediately.
-    """
-
-    def __init__(self, path: Union[str, Path], append: bool = False):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(self.path, "a" if append else "w", encoding="utf-8")
-
-    def write(self, text: str, seconds: float) -> None:
-        self._file.write(json.dumps({"t": round(seconds, 3), "text": text}, ensure_ascii=False) + "\n")
-        self._file.flush()
-
-    def close(self) -> None:
-        self._file.close()
-
-    def __enter__(self) -> "TimedTranscriptWriter":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-
 def write_text(path: Union[str, Path], text: str) -> None:
     """Writes text, replacing the file atomically so readers never see a partial write."""
     path = Path(path)

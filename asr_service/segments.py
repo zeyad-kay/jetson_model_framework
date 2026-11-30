@@ -1,7 +1,7 @@
+import bisect
 import json
 import os
 import re
-import threading
 from pathlib import Path
 from typing import Optional, Union
 
@@ -36,6 +36,8 @@ class SegmentTracker:
     evenly between its fragments, and a word runs from the start of its first
     fragment to the end of its last. A segment runs from its first word's start
     to its last word's end. Pauses are still judged on the raw stamps.
+    Not thread-safe: the ASR service calls it only from its session loop (save() and
+    finalize_outputs()).
     """
 
     def __init__(self, path: Union[str, Path], min_pause: float, min_length: float, chunk_seconds: float):
@@ -51,36 +53,31 @@ class SegmentTracker:
         self._chunk_t = 0.0  # fragments of the chunk still being received
         self._chunk_fragments = []
         self._dirty = True  # write an initial empty file
-        self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.flush()
 
     def add(self, text: str, t: float) -> None:
-        with self._lock:
-            if self._chunk_fragments and t != self._chunk_t:
-                self._flush_chunk()
-            self._chunk_t = t
-            self._chunk_fragments.append(text)
+        if self._chunk_fragments and t != self._chunk_t:
+            self._flush_chunk()
+        self._chunk_t = t
+        self._chunk_fragments.append(text)
 
     def tick(self, t: float) -> None:
         """Reports the audio position; closes the open segment if the pause is long enough."""
-        with self._lock:
-            if self._chunk_fragments and t > self._chunk_t:
-                self._flush_chunk()  # the audio moved on, so that chunk is complete
-            if not self._chunk_fragments and self._open and t - self._last_t >= self.min_pause:
-                self._close_open()
-            self._write_if_dirty()
+        if self._chunk_fragments and t > self._chunk_t:
+            self._flush_chunk()  # the audio moved on, so that chunk is complete
+        if not self._chunk_fragments and self._open and t - self._last_t >= self.min_pause:
+            self._close_open()
+        self._write_if_dirty()
 
     def close(self) -> None:
         """Ends the open segment (the session is over) and writes the file."""
-        with self._lock:
-            self._flush_chunk()
-            self._close_open()
-            self._write_if_dirty()
+        self._flush_chunk()
+        self._close_open()
+        self._write_if_dirty()
 
     def flush(self) -> None:
-        with self._lock:
-            self._write_if_dirty()
+        self._write_if_dirty()
 
     def __len__(self) -> int:
         """Number of segments written (closed)."""
@@ -154,7 +151,182 @@ class SegmentTracker:
             }
             for s in closed
         ]
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        _write_json(self.path, out)
+        self._dirty = False
+
+
+def _write_json(path: Path, value) -> None:
+    """Replaces path's contents atomically, so readers never see a partial write."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class SpeakerSegmentTracker:
+    """Groups timestamped transcript fragments into segments of whole speaker turns, live.
+
+        tracker.add(text, t)        a fragment, stamped with when its first token was said
+        tracker.add_turns(turns)    the diarizer's timeline (see Nemotron)
+        tracker.tick(t)             places the words the timeline now covers
+        tracker.close()             places the rest, ends the open segment, writes the file
+
+    A word runs from its first fragment's stamp to token_seconds after its last one's (the
+    fragments' resolution). The turns are runs of {"start", "end", "speaker"}, speaker None
+    where no one talks, each starting where the one before ended. A word goes to the speaker
+    who talks the longest from margin seconds before its first token to that token's end, or
+    if no one does, to the speaker who talks nearest to it: the decoder emits tokens a little
+    after they are said, the more so for a word's later tokens (its closing punctuation only
+    once the next word starts), so a word's start is the best clue to who said it. It is
+    placed once the turns reach that far.
+
+    A segment holds as many speakers' turns as it takes to reach min_length seconds of
+    audio, and then ends with the turn that reaches it: a placed word joins the open segment
+    unless
+      - its speaker is not the last word's, and the segment already holds min_length seconds
+        (from its first word's start to its last word's end): that turn is over; or
+      - it comes min_pause seconds or more after the segment's last word;
+    then that segment closes and the word opens the next one. A segment also closes once the
+    turns reach min_pause seconds past both its last word and the last speech (a pause), and
+    at close(). A single speaker's turn, however long, is not split but at a pause.
+
+    Only closed segments are written to the JSON file, as a list of
+    {"segment_id": n, "start", "end", "text": [{"word", "start", "end", "speaker"}]}, with
+    segment_id counting up from 1 and speaker the diarizer's number (None if no one was
+    heard yet). The file is replaced atomically, and rewritten only when a segment closes.
+    Not thread-safe: the ASR service calls it only from its session loop (save() and
+    finalize_outputs()).
+    """
+
+    def __init__(self, path: Union[str, Path], min_pause: float, min_length: float, token_seconds: float,
+                 margin: float = 0.24):
+        self.path = Path(path)
+        self.min_pause = min_pause
+        self.min_length = min_length
+        self.token_seconds = token_seconds
+        self.margin = margin
+        self._segments = []  # {"segment_id", "words"}, each word with its "speaker"
+        self._open = False  # whether the last segment (not written yet) can still grow
+        self._pending: list[dict] = []  # words not placed in a segment yet, in order
+        self._word: Optional[dict] = None  # the last word, which can still grow
+        self._boundary = True  # whitespace was seen, so the next text starts a new word
+        self._turns: list[list] = []  # [start, end, speaker]
+        self._turn_starts: list[float] = []
+        self._covered = 0.0  # how far the turns reach
+        self._last_speech = 0.0  # where the last speech in them ends
+        self._dirty = True  # write an initial empty file
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.flush()
+
+    def add(self, text: str, t: float) -> None:
+        for piece in re.findall(r"\s+|\S+", text):
+            if piece.isspace():
+                self._boundary = True
+            elif self._word is not None and not self._boundary:
+                self._word["word"] += piece
+                self._word["end"] = max(self._word["end"], t + self.token_seconds)
+            else:
+                self._word = {"word": piece, "start": t, "end": t + self.token_seconds}
+                self._pending.append(self._word)
+                self._boundary = False
+
+    def add_turns(self, turns: list[dict]) -> None:
+        for turn in turns:
+            start, end, speaker = turn["start"], turn["end"], turn["speaker"]
+            last = self._turns[-1] if self._turns else None
+            if last is not None and last[2] == speaker and last[1] == start:
+                last[1] = end
+            else:
+                self._turns.append([start, end, speaker])
+                self._turn_starts.append(start)
+            self._covered = max(self._covered, end)
+            if speaker is not None:
+                self._last_speech = max(self._last_speech, end)
+
+    def tick(self, t: float) -> None:
+        """Places the words the turns now cover, and closes the open segment at a pause."""
+        self._advance(force=False)
+        self._write_if_dirty()
+
+    def close(self) -> None:
+        """Places the rest of the words (the session is over), ends the open segment and writes the file."""
+        self._advance(force=True)
+        self._close_open()
+        self._write_if_dirty()
+
+    def flush(self) -> None:
+        self._write_if_dirty()
+
+    def __len__(self) -> int:
+        """Number of segments written (closed)."""
+        return len(self._segments) - self._open
+
+    def _advance(self, force: bool) -> None:
+        while self._pending and (force or self._pending[0]["start"] + self.token_seconds <= self._covered):
+            word = self._pending.pop(0)
+            self._place(word, self._speaker_of(word))
+        if (self._open and not self._pending
+                and max(self._last_word()["end"], self._last_speech) + self.min_pause <= self._covered):
+            self._close_open()
+
+    def _place(self, word: dict, speaker: Optional[int]) -> None:
+        word["speaker"] = speaker
+        if self._open:
+            words = self._segments[-1]["words"]
+            last = words[-1]
+            turn_over = speaker != last["speaker"] and last["end"] - words[0]["start"] >= self.min_length
+            if turn_over or word["start"] - last["end"] >= self.min_pause:
+                self._close_open()
+        if not self._open:
+            self._segments.append({"segment_id": len(self._segments) + 1, "words": []})
+            self._open = True
+        self._segments[-1]["words"].append(word)
+
+    def _last_word(self) -> dict:
+        return self._segments[-1]["words"][-1]
+
+    def _speaker_of(self, word: dict) -> Optional[int]:
+        """The speaker who talks the longest around the word's start, else the nearest one."""
+        lo, hi = word["start"] - self.margin, word["start"] + self.token_seconds
+        i = max(bisect.bisect_right(self._turn_starts, lo) - 1, 0)
+        talk: dict[int, float] = {}
+        j = i
+        while j < len(self._turns) and self._turns[j][0] < hi:
+            start, end, speaker = self._turns[j]
+            overlap = min(end, hi) - max(start, lo)
+            if speaker is not None and overlap > 0:
+                talk[speaker] = talk.get(speaker, 0.0) + overlap
+            j += 1
+        if talk:
+            return max(talk, key=talk.get)
+        before = next((t for t in reversed(self._turns[: i + 1]) if t[2] is not None and t[1] <= lo), None)
+        after = next((t for t in self._turns[j:] if t[2] is not None), None)
+        if before is None or after is None:
+            return (before or after or (None, None, None))[2]
+        return before[2] if lo - before[1] <= after[0] - hi else after[2]
+
+    def _close_open(self) -> None:
+        if self._open:
+            self._open = False
+            self._dirty = True
+            if self._word is self._last_word():
+                self._boundary = True  # a written word doesn't grow: more text starts a new one
+
+    def _write_if_dirty(self) -> None:
+        if not self._dirty:
+            return
+        closed = self._segments[:-1] if self._open else self._segments
+        out = [
+            {
+                "segment_id": s["segment_id"],
+                "start": round(s["words"][0]["start"], 3),
+                "end": round(s["words"][-1]["end"], 3),
+                "text": [
+                    {"word": w["word"], "start": round(w["start"], 3), "end": round(w["end"], 3),
+                     "speaker": w["speaker"]}
+                    for w in s["words"]
+                ],
+            }
+            for s in closed
+        ]
+        _write_json(self.path, out)
         self._dirty = False
