@@ -1,5 +1,5 @@
-# Test clients (tests/integration, tests/e2e) with a full ffmpeg: RTSP output, the mp3/h264
-# decoders and the aac/libx264 encoders, which the host's ffmpeg lacks.
+# Test clients (tests/integration, tests/e2e) with a full ffmpeg: the mp3/h264 decoders and the
+# aac/libx264 encoders, which the host's ffmpeg lacks.
 # The test media (integration/*/inputs, ground_truth) is mounted at runtime, not baked in.
 FROM ubuntu:24.04
 

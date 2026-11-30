@@ -111,6 +111,13 @@ class WorkerServiceManager:
         if self.monitor:
             self.stop_monitoring()
 
+    def __enter__(self) -> "WorkerServiceManager":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
     def start_monitoring(self) -> None:
         """Checks every service each monitor_interval in a background thread. A no-op if already running."""
         if self._thread is not None:

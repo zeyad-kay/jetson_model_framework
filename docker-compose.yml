@@ -29,8 +29,7 @@ services:
         target: /app/server
         read_only: true
     # Host networking so the server sees the address clients reach it at (the
-    # hotspot's) and can hand back a publish URL that works. It listens on 8000
-    # (control) and 8554 (RTSP).
+    # hotspot's) and can hand back upload URLs that work. It listens on 8000 (HTTP).
     network_mode: host
 
   asr_service:
@@ -256,5 +255,5 @@ services:
   server_test:
     <<: *service_test
     entrypoint: ["python3", "/tests/integration/server/main.py"]
-    # Host networking, like the server: the control port, RTSP and MediaMTX's local-only API.
+    # Host networking, like the server: its HTTP port.
     network_mode: host

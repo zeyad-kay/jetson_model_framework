@@ -1,5 +1,6 @@
 """The server's side of sessions: Session (server/sessions.py) writes session.json and marks its
-recordings complete; WorkerServiceManager (server/services.py) reads the services' heartbeats."""
+recordings complete, and SessionManager runs them (one active at a time, exports, what the last run
+left); WorkerServiceManager (server/services.py) reads the services' heartbeats."""
 
 import json
 import logging
@@ -10,9 +11,7 @@ import pytest
 from common.io import done_marker
 from server import sessions as server_sessions
 from server.services import WorkerServiceClient, WorkerServiceManager
-from server.config import Config
-from server.coordinator import Coordinator
-from server.sessions import Session, abort_unfinished
+from server.sessions import NotActive, Session, SessionManager, abort_unfinished
 
 
 def read(path):
@@ -21,78 +20,65 @@ def read(path):
 
 # --- Session ----------------------------------------------------------------------------
 
-events = []
-
-
-class FakeListener:
-    """Stands in for AudioListener / VideoListener: records when it stops."""
-
-    def __init__(self, url, client, session_id, output_path, **_):
-        self.output_path = output_path
-
-    def start(self):
-        pass
-
-    def stop(self):
-        # The recorder's last write: the marker must not exist yet.
-        events.append(("stop", self.output_path.name, done_marker(self.output_path).exists()))
-
-
-class FakeMedia:
-    client = None
-
-    def read_url(self, session_id):
-        return f"rtsp://media/{session_id}"
-
-
 @pytest.fixture(autouse=True)
-def fake_listeners(monkeypatch):
-    events.clear()
-    monkeypatch.setattr(server_sessions, "AudioListener", FakeListener)
-    monkeypatch.setattr(server_sessions, "VideoListener", FakeListener)
+def fake_decoder(monkeypatch):
+    # The audio "decoder" copies the uploaded bytes to audio.pcm as they are.
+    monkeypatch.setattr(server_sessions, "decoder_cmd", lambda rate: ["cat"])
 
 
 def test_a_new_session_has_session_json_naming_its_services(tmp_path):
-    session = Session.create(tmp_path, FakeMedia(), 16000, services=["asr_service", "video_service"])
+    session = Session.create(tmp_path, 16000, services=["asr_service", "video_service"])
     info = read(session.path / "session.json")
     assert info["id"] == session.id and info["created"]
     assert info["services"] == ["asr_service", "video_service"]
     assert all((session.path / sub).is_dir() for sub in ("audio", "transcript", "video", "extractions"))
-    assert "services" not in read(Session.create(tmp_path, FakeMedia(), 16000).path / "session.json")
+    assert "services" not in read(Session.create(tmp_path, 16000).path / "session.json")
 
 
-def test_stop_marks_both_recordings_complete_after_the_recorders_stop(tmp_path):
-    session = Session.create(tmp_path, FakeMedia(), 16000)
+def test_stop_marks_both_recordings_complete_once_their_uploads_finish(tmp_path):
+    session = Session.create(tmp_path, 16000)
     session.start()
-    session.stop()
-    assert events == [("stop", "audio.pcm", False), ("stop", "video.ts", False)]
-    # Even though nothing was recorded: the services stop waiting for the files.
+    done = []
+    session.stop(on_done=lambda: done.append(True))
+    assert session.join(5)
+    # Even though nothing was uploaded: the services stop waiting for the files.
     assert read(done_marker(session.audio_pcm)) == {"status": "ok"}
     assert read(done_marker(session.video_ts)) == {"status": "ok"}
+    assert done == [True]
     session.stop()  # twice is fine
+    assert done == [True]
 
 
-def test_stop_marks_the_recordings_complete_even_if_a_recorder_fails(tmp_path, monkeypatch):
-    session = Session.create(tmp_path, FakeMedia(), 16000)
+def test_stop_ends_each_recording_with_what_was_uploaded(tmp_path):
+    session = Session.create(tmp_path, 16000)
+    session.start()
+    session.audio.append(0, b"abc")
+    session.stop()
+    assert session.join(5)
+    assert read(done_marker(session.audio_pcm)) == read(done_marker(session.video_ts)) == {"status": "ok"}
+    assert session.audio_aac.read_bytes() == session.audio_pcm.read_bytes() == b"abc"
+    assert not session.video_ts.exists()  # no chunk came: the video service never sees an empty file
 
-    def fail():
-        raise RuntimeError("stuck")
 
-    monkeypatch.setattr(session._audio, "stop", fail)
-    with pytest.raises(RuntimeError):
-        session.stop()
+def test_a_session_stopped_without_being_started_is_still_marked_complete(tmp_path):
+    session = Session.create(tmp_path, 16000)
+    session.stop()
+    assert session.join(5)
     assert done_marker(session.audio_pcm).exists() and done_marker(session.video_ts).exists()
 
 
 def test_abort_unfinished_marks_the_recordings_a_previous_run_left_unfinished(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger="server.sessions")
-    cut_off = Session.create(tmp_path, FakeMedia(), 16000)  # the server died while recording it
+    cut_off = Session.create(tmp_path, 16000)  # the server died while recording it
     cut_off.audio_pcm.write_bytes(b"\0" * 100)
-    half = Session.create(tmp_path, FakeMedia(), 16000)  # died between the two markers
+    half = Session.create(tmp_path, 16000)  # died between the two markers
     from common.io import write_done
     write_done(half.audio_pcm)
-    stopped = Session.create(tmp_path, FakeMedia(), 16000)
+    stopped = Session.create(tmp_path, 16000)
     stopped.stop()
+    assert stopped.join(5)
+    leftover = cut_off.video_dir / ".chunk-abc.mp4"  # a chunk that was still being received
+    leftover.write_bytes(b"x")
     (tmp_path / "before_session_json" / "audio").mkdir(parents=True)
 
     assert abort_unfinished(tmp_path) == sorted([cut_off.id, half.id])
@@ -100,6 +86,7 @@ def test_abort_unfinished_marks_the_recordings_a_previous_run_left_unfinished(tm
     assert read(done_marker(half.audio_pcm)) == {"status": "ok"}
     assert read(done_marker(half.video_ts)) == {"status": "aborted"}
     assert read(done_marker(stopped.audio_pcm)) == read(done_marker(stopped.video_ts)) == {"status": "ok"}
+    assert not leftover.exists()
     assert not any((tmp_path / "before_session_json").rglob("*.done"))
     assert f"session {cut_off.id} was left recording by a previous run" in caplog.text
     assert abort_unfinished(tmp_path) == []  # nothing left to mark
@@ -107,13 +94,10 @@ def test_abort_unfinished_marks_the_recordings_a_previous_run_left_unfinished(tm
 
 
 def test_the_server_marks_unfinished_recordings_when_it_starts(tmp_path, monkeypatch):
-    left = Session.create(tmp_path, FakeMedia(), 16000)
-    coordinator = Coordinator(Config(sessions_dir=str(tmp_path), services=(), monitor=False))
-    started = []
-    monkeypatch.setattr(coordinator._media, "start", lambda: started.append(done_marker(left.audio_pcm).exists()))
-    coordinator.start()
-    assert started == [True]  # before anything else starts
-    assert read(done_marker(left.video_ts)) == {"status": "aborted"}
+    left = Session.create(tmp_path, 16000)
+    sessions = SessionManager(tmp_path, 16000, [])
+    with sessions:
+        assert read(done_marker(left.audio_pcm)) == read(done_marker(left.video_ts)) == {"status": "aborted"}
 
 
 # --- heartbeats -------------------------------------------------------------------------
@@ -174,7 +158,6 @@ def test_the_manager_reports_every_service(tmp_path):
 
 # --- exports ----------------------------------------------------------------------------
 
-from server import coordinator as server_coordinator  # noqa: E402
 from server.sessions import export, unexported  # noqa: E402
 
 
@@ -217,25 +200,14 @@ def test_export_converts_both_recordings_and_can_skip_existing_exports(tmp_path,
     assert calls == [("video.mp4", None)]
 
 
-class FakeMediaClient:
-    def add_path(self, name):
-        pass
-
-    def delete_path(self, name):
-        pass
-
-
 @pytest.fixture
-def coordinator(tmp_path, monkeypatch):
-    c = Coordinator(Config(sessions_dir=str(tmp_path), services=(), monitor=False))
-    c._media.client = FakeMediaClient()
-    monkeypatch.setattr(c._media, "start", lambda: None)
-    monkeypatch.setattr(c._media, "stop", lambda: None)
-    yield c
-    c._exporter.shutdown(wait=False, cancel_futures=True)
+def sessions(tmp_path):
+    s = SessionManager(tmp_path, 16000, [])
+    yield s
+    s._exporter.shutdown(wait=False, cancel_futures=True)
 
 
-def test_stop_session_replies_before_the_export_and_it_runs_in_the_background(coordinator, monkeypatch):
+def test_stop_returns_before_the_export_and_it_runs_in_the_background(sessions, monkeypatch):
     import threading
 
     release, exported = threading.Event(), []
@@ -245,40 +217,42 @@ def test_stop_session_replies_before_the_export_and_it_runs_in_the_background(co
         exported.append((folder.name, threading.current_thread().name))
         return True
 
-    monkeypatch.setattr(server_coordinator, "export", slow_export)
-    session = coordinator.start_session().session
-    assert coordinator.stop_session() is session  # returns while the export waits
+    monkeypatch.setattr(server_sessions, "export", slow_export)
+    session = sessions.start()
+    assert sessions.stop(session.id) is session  # returns while the export waits
+    assert session.join(5)
     assert done_marker(session.audio_pcm).exists() and done_marker(session.video_ts).exists()
     assert exported == []
     release.set()
-    coordinator._exporter.shutdown(wait=True)
+    sessions._exporter.shutdown(wait=True)
     assert exported[0][0] == session.id and exported[0][1].startswith("export")
 
 
-def test_a_failing_export_is_logged_and_doesnt_fail_stop_session(coordinator, monkeypatch, caplog):
+def test_a_failing_export_is_logged_and_doesnt_fail_the_stop(sessions, monkeypatch, caplog):
     def broken(folder, rate, skip_existing=False):
         raise OSError("disk full")
 
-    monkeypatch.setattr(server_coordinator, "export", broken)
-    session = coordinator.start_session().session
-    coordinator.stop_session()
-    coordinator._exporter.shutdown(wait=True)
+    monkeypatch.setattr(server_sessions, "export", broken)
+    session = sessions.start()
+    sessions.stop(session.id)
+    assert session.join(5)  # the export is queued once both uploads have finished
+    sessions._exporter.shutdown(wait=True)
     assert f"exporting session {session.id} failed" in caplog.text
 
 
-def test_start_exports_what_a_previous_run_left_unexported(tmp_path, coordinator, monkeypatch):
+def test_open_exports_what_a_previous_run_left_unexported(tmp_path, sessions, monkeypatch):
     cut_off = recorded(tmp_path, "cut_off", marked=False)  # abort_unfinished marks it first
     half = recorded(tmp_path, "half", exported=["audio.mp3"])
     recorded(tmp_path, "done", exported=["audio.mp3", "video.mp4"])
     exported = []
-    monkeypatch.setattr(server_coordinator, "export",
+    monkeypatch.setattr(server_sessions, "export",
                         lambda folder, rate, skip_existing=False: exported.append((folder.name, skip_existing)) or True)
-    coordinator.start()
-    coordinator._exporter.shutdown(wait=True)  # every queued export done
+    sessions.open()
+    sessions._exporter.shutdown(wait=True)  # every queued export done
     assert sorted(exported) == [(cut_off.name, True), (half.name, True)]
 
 
-def test_stop_finishes_the_export_under_way_and_drops_the_queued_ones(tmp_path, coordinator, monkeypatch):
+def test_close_finishes_the_export_under_way_and_drops_the_queued_ones(tmp_path, sessions, monkeypatch):
     import threading
 
     for name in ("a", "b", "c"):
@@ -291,9 +265,37 @@ def test_stop_finishes_the_export_under_way_and_drops_the_queued_ones(tmp_path, 
         exported.append(folder.name)
         return True
 
-    monkeypatch.setattr(server_coordinator, "export", slow_export)
-    coordinator.start()
+    monkeypatch.setattr(server_sessions, "export", slow_export)
+    sessions.open()
     assert started.wait(5)
     threading.Timer(0.1, release.set).start()
-    coordinator.stop()
+    sessions.close()
     assert exported == ["a"]  # b and c are left for the next start
+
+
+def test_get_finds_every_session_of_this_run(sessions):
+    first = sessions.start()
+    second = sessions.start()  # ends the first
+    assert sessions.get(first.id) is first and sessions.get(second.id) is second
+    assert sessions.get("nosuchid") is None
+
+
+def test_closing_ends_the_active_session_and_leaves_its_export(sessions, monkeypatch):
+    exported = []
+    monkeypatch.setattr(server_sessions, "export",
+                        lambda folder, rate, skip_existing=False: exported.append(folder.name) or True)
+    session = sessions.start()
+    session.audio.append(0, b"ab")
+    sessions.close()
+    assert read(done_marker(session.audio_pcm)) == read(done_marker(session.video_ts)) == {"status": "ok"}
+    assert exported == []  # the next open() exports it
+
+
+def test_only_the_active_session_can_be_stopped(sessions):
+    with pytest.raises(NotActive):
+        sessions.stop("nosuchid")
+    first = sessions.start()
+    second = sessions.start()  # ends the first
+    with pytest.raises(NotActive, match=f"session {first.id} isn't active; {second.id} is"):
+        sessions.stop(first.id)
+    assert sessions.stop(second.id) is second
