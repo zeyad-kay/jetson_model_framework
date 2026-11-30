@@ -186,7 +186,7 @@ method's). A refused request's reply has `"error"`.
 
 | Request | Reply |
 |---|---|
-| `POST /sessions` | `201 {"session_id", "audio_upload_url", "video_upload_url", "services"}`. The URLs use the address the client reached the server at; `services` says which model services are up (one that is down picks the session up once it is back). A session still active is ended first, as if stopped. `500 {"error"}` if it couldn't be started |
+| `POST /sessions` | `201 {"session_id", "audio_upload_url", "video_upload_url", "max_audio_bytes", "max_video_bytes", "services"}`. The URLs use the address the client reached the server at; `max_audio_bytes` / `max_video_bytes` are the most bytes one audio upload / one video chunk may hold (`SERVER_UPLOAD_MAX_AUDIO_BYTES` / `SERVER_UPLOAD_MAX_VIDEO_BYTES`); `services` says which model services are up (one that is down picks the session up once it is back). A session still active is ended first, as if stopped. `500 {"error"}` if it couldn't be started |
 | `POST /sessions/<id>/stop` | `200 {"session_id", "audio_received", "video_received"}`: what the server holds of each. `409` if the session isn't the active one (it was stopped, or another has started since), `404` if the server doesn't know it |
 
 The client stops a session only once it has uploaded everything it recorded, including any
@@ -208,7 +208,7 @@ was lost costs nothing but a retry. One request at a time per stream keeps each 
 | `409 {"error", "received"}` | past the end of what the server holds: a gap. Upload from `received` |
 | `422 {"error", "received"}` | (video) the chunk isn't a readable MP4 with a video stream. It is skipped, kept as `video/rejected/<n>.mp4`, and counted: go on from `received` |
 | `400 {"error"}` | a missing or bad `offset` or chunk number, or a bad `Content-Length` |
-| `411` / `413 {"error"}` | no `Content-Length` / more than `SERVER_UPLOAD_MAX_AUDIO_BYTES` or `SERVER_UPLOAD_MAX_VIDEO_BYTES` |
+| `411 {"error"}` / `413 {"error", "max_bytes"}` | no `Content-Length` / more than `max_audio_bytes` or `max_video_bytes` (from `POST /sessions`) |
 | `404 {"error"}` | no such session (in this run of the server) |
 | `410 {"error", "received"}` | that stream of the session has finished: no more uploads |
 
@@ -228,7 +228,7 @@ a keyframe (Android: `MediaRecorder.setNextOutputFile` moves on to the next file
 iOS: a new `AVAssetWriter` per chunk). The server remuxes each to MPEG-TS without re-encoding,
 its timestamps carrying on from where the chunk before ended, and appends it to
 `video/video.ts`. Only the first video stream is kept: the audio comes from the audio upload.
-A chunk can be of any length and size up to the limit; a few to 20 seconds is usual.
+A chunk can be of any length and size up to `max_video_bytes`; a few to 20 seconds is usual.
 
 The client loop (`tests/integration/client.py` is a reference client: `ServerClient` for the
 sessions, `AudioUploader` and `VideoUploader` for the uploads):
@@ -237,7 +237,7 @@ sessions, `AudioUploader` and `VideoUploader` for the uploads):
 received = GET                                    # on (re)connecting
 every 20 s, or when the recording ends:
     while there is something past received:       # audio: bytes; video: finished chunks
-        try:   received = PUT(it).received        # audio: file[received : received + MAX] at offset=received
+        try:   received = PUT(it).received        # audio: file[received : received + max_audio_bytes] at offset=received
                                                   # video: chunk number received
         except network error: back off (1 s, 2 s, 4 s ...), then received = GET
 POST /sessions/<id>/stop                          # once both are all uploaded

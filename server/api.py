@@ -71,6 +71,10 @@ class Api:
             # Where the client uploads: the address it reached us at.
             "audio_upload_url": f"{base}/audio",
             "video_upload_url": f"{base}/video",
+            # The most bytes one upload may hold (more is refused with 413): the client cuts the audio
+            # into pieces of at most max_audio_bytes, and keeps each video chunk under max_video_bytes.
+            "max_audio_bytes": self._max_audio_bytes,
+            "max_video_bytes": self._max_video_bytes,
             # Which services are up; a false means that service picks the session up only once it is back.
             "services": self._services.check(),
         }

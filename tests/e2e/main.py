@@ -109,7 +109,8 @@ def main() -> None:
         streams = []  # (recorder command, uploader) for each of audio and video
         if audio:
             streams.append((audio_record_cmd(args.ffmpeg, audio, recordings / "audio.aac"),
-                            AudioUploader(session["audio_upload_url"], recordings / "audio.aac")))
+                            AudioUploader(session["audio_upload_url"], recordings / "audio.aac",
+                                          max_bytes=session["max_audio_bytes"])))
         if video:
             (recordings / "video").mkdir()
             streams.append((video_record_cmd(args.ffmpeg, video, recordings / "video",

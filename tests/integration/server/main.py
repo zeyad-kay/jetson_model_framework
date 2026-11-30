@@ -138,6 +138,8 @@ def start(client: ServerClient, args: argparse.Namespace, checks: Checks) -> tup
         url = reply.get(f"{kind}_upload_url", "")
         checks.check(url.startswith("http://") and url.endswith(f"/sessions/{session_id}/{kind}"),
                      f"starting a session gives the URL to upload its {kind} to: {url}")
+        limit = reply.get(f"max_{kind}_bytes")
+        checks.check(isinstance(limit, int) and limit > 0, f"and the most bytes one {kind} upload may hold: {limit}")
     services = reply.get("services")
     checks.check(isinstance(services, dict) and set(services) == set(SERVICES)
                  and all(isinstance(up, bool) for up in services.values()),
@@ -194,7 +196,7 @@ def check_recording(args: argparse.Namespace, client: ServerClient, checks: Chec
 
     aac, chunks_dir = args.work_dir / f"{session_id}.aac", args.work_dir / f"{session_id}-video"
     audio_recorder, video_recorder = record_audio(args, aac), record_video(args, chunks_dir)
-    audio = AudioUploader(reply["audio_upload_url"], aac)
+    audio = AudioUploader(reply["audio_upload_url"], aac, max_bytes=reply["max_audio_bytes"])
     video = VideoUploader(reply["video_upload_url"], chunks_dir)
     errors = []
 

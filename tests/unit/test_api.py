@@ -100,7 +100,7 @@ def test_starting_a_session_says_where_to_upload(server):
     session_id = body["session_id"]
     assert sessions.get(session_id) is not None
     port = connect().port
-    assert body == {"session_id": session_id, "services": {},
+    assert body == {"session_id": session_id, "services": {}, "max_audio_bytes": 100, "max_video_bytes": 200,
                     "audio_upload_url": f"http://127.0.0.1:{port}/sessions/{session_id}/audio",
                     "video_upload_url": f"http://127.0.0.1:{port}/sessions/{session_id}/video"}
     # The URLs are built from the address the client reached the server at.
@@ -181,8 +181,10 @@ def test_bad_uploads_are_refused(server):
     for path in (f"{video}/x", f"{video}/-1"):
         status, body = request(connect(), "PUT", path, b"zz")
         assert status == 400 and "chunk number" in body["error"], path
-    assert request(connect(), "PUT", f"{audio}?offset=0", b"z" * 101)[0] == 413
-    assert request(connect(), "PUT", f"{video}/0", b"z" * 201)[0] == 413
+    assert request(connect(), "PUT", f"{audio}?offset=0", b"z" * 101) == (
+        413, {"error": "the body holds at most 100 bytes", "max_bytes": 100})
+    assert request(connect(), "PUT", f"{video}/0", b"z" * 201) == (
+        413, {"error": "the body holds at most 200 bytes", "max_bytes": 200})
     assert request(connect(), "PUT", f"{video}/0", b"z" * 101)[0] == 200  # video has its own limit
     status, body = request(connect(), "PUT", video, b"zz")  # no chunk number: GET's URL
     assert status == 405 and "GET" in body["error"]

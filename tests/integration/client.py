@@ -94,8 +94,8 @@ class ServerClient:
         self.timeout = timeout
 
     def start_session(self) -> tuple[int, dict]:
-        """POST /sessions: (status, reply); 201 with session_id, audio_upload_url, video_upload_url
-        and services."""
+        """POST /sessions: (status, reply); 201 with session_id, audio_upload_url, video_upload_url,
+        max_audio_bytes, max_video_bytes and services."""
         status, body = request("POST", f"{self.base_url}/sessions", b"", self.timeout)
         log.info("start session -> %s %s", status, body)
         return status, body
@@ -178,7 +178,8 @@ class _Uploader:
 
 
 class AudioUploader(_Uploader):
-    """Uploads `path`, a growing ADTS file, to `url` (start_session's audio_upload_url)."""
+    """Uploads `path`, a growing ADTS file, to `url` (start_session's audio_upload_url), at most
+    `max_bytes` (start_session's max_audio_bytes) per request."""
 
     def __init__(self, url: str, path: Path, max_bytes: int = 1024 * 1024, timeout: float = 15.0, retries: int = 5):
         super().__init__(url, timeout, retries)
