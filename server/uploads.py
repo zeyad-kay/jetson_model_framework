@@ -34,7 +34,7 @@ log = get_logger(__name__)
 class UploadRejected(Exception):
     """An upload the server refuses; `received` is what it holds."""
 
-    def __init__(self, message: str, received: int):
+    def __init__(self, message: str, received: int) -> None:
         super().__init__(message)
         self.received = received
 
@@ -72,12 +72,12 @@ class UploadStore:
     self._cond.
     """
 
-    what = "store"  # what the store holds, for messages
+    what: str = "store"  # what the store holds, for messages
 
-    def __init__(self, raw_path: Union[str, Path]):
+    def __init__(self, raw_path: Union[str, Path]) -> None:
         self.raw_path = Path(raw_path)
-        self.folder = self.raw_path.parent  # audio/ or video/: uploads are received here
-        self.name = self.folder.parent.name  # for logs: the session's id
+        self.directory = self.raw_path.parent  # audio/ or video/: uploads are received here
+        self.name = self.directory.parent.name  # for logs: the session's id
         self._cond = threading.Condition()
         self._received = 0
         self._opened = False
@@ -115,8 +115,8 @@ class UploadStore:
             return position == self._received
 
     def temppath(self) -> Path:
-        """A new, empty file in the store's folder to receive a piece into, for persist()."""
-        fd, path = tempfile.mkstemp(dir=self.folder, prefix=".incoming-")
+        """A new, empty file in the store's directory to receive a piece into, for persist()."""
+        fd, path = tempfile.mkstemp(dir=self.directory, prefix=".incoming-")
         os.close(fd)
         return Path(path)
 
@@ -178,7 +178,7 @@ class AudioUploadStore(UploadStore):
 
     what = "audio"
 
-    def __init__(self, aac_path: Union[str, Path]):
+    def __init__(self, aac_path: Union[str, Path]) -> None:
         super().__init__(aac_path)
         self._fd: Optional[int] = None  # raw_path, open for writing (not O_APPEND: copy_file_range refuses it)
         self._size = 0  # raw_path's length: where the next piece goes

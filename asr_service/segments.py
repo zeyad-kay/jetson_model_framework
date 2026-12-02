@@ -3,7 +3,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 # A word that ends a sentence: ends in . ! or ?, maybe followed by closing quotes or brackets.
 _SENTENCE_END = re.compile(r"[.!?][\"')\]]*$")
@@ -30,6 +30,11 @@ class SegmentTracker:
     until it closes. The file is replaced atomically, so readers never see a
     partial write, and it is rewritten only when a segment closes.
 
+    segments carries on a transcript an earlier run wrote (the file's closed
+    segments, which it keeps, numbering the new ones after them); start is where
+    the audio fed from now on begins, in seconds (the fragments' stamps are at
+    least that).
+
     Word times are estimates. Fragments arrive stamped with the end of the
     audio chunk (chunk_seconds long) they were decoded from, so every fragment
     of a chunk shares one stamp. Once a chunk is complete its span is divided
@@ -40,18 +45,20 @@ class SegmentTracker:
     finalize_outputs()).
     """
 
-    def __init__(self, path: Union[str, Path], min_pause: float, min_length: float, chunk_seconds: float):
+    def __init__(self, path: Union[str, Path], min_pause: float, min_length: float, chunk_seconds: float,
+                 segments: Optional[list[dict]] = None, start: float = 0.0):
         self.path = Path(path)
         self.min_pause = min_pause
         self.min_length = min_length
         self.chunk_seconds = chunk_seconds
-        self._segments = []
+        self._segments = list(segments or [])
+        self._start = start  # where the audio begins
         self._open = False  # whether the last segment (not written yet) can still grow
-        self._last_t = 0.0  # stamp of the last chunk added to the open segment
+        self._last_t = start  # stamp of the last chunk added to the open segment
         self._word: Optional[dict] = None  # the word still being built, in the open segment
         self._boundary = True  # whitespace was seen, so the next text starts a new word
-        self._chunk_t = 0.0  # fragments of the chunk still being received
-        self._chunk_fragments = []
+        self._chunk_t = start  # fragments of the chunk still being received
+        self._chunk_fragments: list[str] = []
         self._dirty = True  # write an initial empty file
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.flush()
@@ -91,7 +98,7 @@ class SegmentTracker:
             return
         if self._open and t - self._last_t >= self.min_pause:
             self._close_open()
-        start = max(t - self.chunk_seconds, 0.0)
+        start = max(t - self.chunk_seconds, self._start)
         step = (t - start) / len(fragments)
         for i, fragment in enumerate(fragments):
             for piece in re.findall(r"\s+|\S+", fragment):
@@ -155,7 +162,7 @@ class SegmentTracker:
         self._dirty = False
 
 
-def _write_json(path: Path, value) -> None:
+def _write_json(path: Path, value: Any) -> None:
     """Replaces path's contents atomically, so readers never see a partial write."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -193,26 +200,31 @@ class SpeakerSegmentTracker:
     {"segment_id": n, "start", "end", "text": [{"word", "start", "end", "speaker"}]}, with
     segment_id counting up from 1 and speaker the diarizer's number (None if no one was
     heard yet). The file is replaced atomically, and rewritten only when a segment closes.
+
+    segments carries on a transcript an earlier run wrote (the file's closed segments, which
+    it keeps, numbering the new ones after them); start is where the audio fed from now on
+    begins, in seconds (the fragments' stamps and the turns are at least that).
     Not thread-safe: the ASR service calls it only from its session loop (save() and
     finalize_outputs()).
     """
 
     def __init__(self, path: Union[str, Path], min_pause: float, min_length: float, token_seconds: float,
-                 margin: float = 0.24):
+                 margin: float = 0.24, segments: Optional[list[dict]] = None, start: float = 0.0):
         self.path = Path(path)
         self.min_pause = min_pause
         self.min_length = min_length
         self.token_seconds = token_seconds
         self.margin = margin
-        self._segments = []  # {"segment_id", "words"}, each word with its "speaker"
+        # {"segment_id", "words"}, each word with its "speaker"
+        self._segments = [{"segment_id": s["segment_id"], "words": list(s["text"])} for s in segments or []]
         self._open = False  # whether the last segment (not written yet) can still grow
         self._pending: list[dict] = []  # words not placed in a segment yet, in order
         self._word: Optional[dict] = None  # the last word, which can still grow
         self._boundary = True  # whitespace was seen, so the next text starts a new word
         self._turns: list[list] = []  # [start, end, speaker]
         self._turn_starts: list[float] = []
-        self._covered = 0.0  # how far the turns reach
-        self._last_speech = 0.0  # where the last speech in them ends
+        self._covered = start  # how far the turns reach
+        self._last_speech = start  # where the last speech in them ends
         self._dirty = True  # write an initial empty file
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.flush()
@@ -297,7 +309,7 @@ class SpeakerSegmentTracker:
                 talk[speaker] = talk.get(speaker, 0.0) + overlap
             j += 1
         if talk:
-            return max(talk, key=talk.get)
+            return max(talk, key=lambda speaker: talk[speaker])
         before = next((t for t in reversed(self._turns[: i + 1]) if t[2] is not None and t[1] <= lo), None)
         after = next((t for t in self._turns[j:] if t[2] is not None), None)
         if before is None or after is None:

@@ -36,9 +36,11 @@ import tempfile
 import threading
 from pathlib import Path
 
-# The test media, and testlog.py, are shared with the integration tests.
+# The test media, and testlog.py, are shared with the integration tests, and the client
+# (client.py) with the server's.
 INTEGRATION = Path(__file__).resolve().parent.parent / "integration"
 sys.path.insert(0, str(INTEGRATION))
+sys.path.insert(0, str(INTEGRATION / "server"))
 import testlog  # noqa: E402
 from testlog import fail, log  # noqa: E402
 from client import (AudioUploader, ServerClient, UploadError, VideoUploader, audio_record_cmd,  # noqa: E402

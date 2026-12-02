@@ -25,6 +25,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))  # tests/integration, for harness.py
@@ -73,8 +74,8 @@ def wer(reference: list[str], hypothesis: list[str]) -> tuple[float, int, int, i
 
 
 def ffmpeg_cmd(ffmpeg: str, audio: Path, sampling_rate: int) -> list[str]:
-    """Decodes `audio` at its native rate (-re) to raw PCM on stdout, flushing each packet,
-    the same format as the server's AudioListener."""
+    """Decodes `audio` at its native rate (-re) to raw PCM on stdout, flushing each packet: the
+    same output as the server's AudioDecoder (server/converters.py), which decodes the app's AAC."""
     return [
         ffmpeg, "-hide_banner", "-loglevel", "warning",
         "-re", "-i", str(audio),
@@ -108,7 +109,7 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks, ground_tr
     transcript_dir = session_dir / "transcript"
 
     segments_path = transcript_dir / "segments.json"
-    segments = None
+    segments: Any = None  # the JSON in segments.json, if it is there
     segments_ok = False
     text = ""
     if segments_path.is_file():
@@ -143,7 +144,7 @@ def main() -> None:
     parser.add_argument("--sampling-rate", type=int, default=16000,
                         help="PCM sample rate; must match the ASR's SAMPLING_RATE (default: 16000)")
     parser.add_argument("--ground-truth", type=Path,
-                        help=f"folder with the reference segments.json (default: "
+                        help=f"directory with the reference segments.json (default: "
                              f"{GROUND_TRUTH} for the default audio; none for another --audio-file, "
                              "which skips the ground truth checks)")
     parser.add_argument("--max-wer", type=float, default=0.15,

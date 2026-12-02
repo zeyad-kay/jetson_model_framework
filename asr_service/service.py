@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,6 +35,13 @@ class ASRService(WorkerService):
              complete: segments.json.done ({"status": "ok", "failed" or "abandoned"}), even if
              the session failed (its output marker).
 
+    A session an earlier run left unfinished (it crashed, or was shut down) carries on from
+    the end of the last segment it wrote (resume()): segments.json keeps those segments, and
+    the model decodes the audio from there as a new stream, its times shifted to the
+    session's. The words of the segment that was still open are transcribed again. With
+    diarize, the diarizer starts over too: it numbers the speakers again from 0 in order of
+    first arrival, so a speaker's number may differ from before.
+
     The session ends once the server marks audio.pcm complete (audio.pcm.done) and the rest
     of the audio is transcribed, or once nothing in the session has changed for
     abandon_timeout seconds without that marker ("abandoned").
@@ -46,6 +54,11 @@ class ASRService(WorkerService):
         self.config = config
         # The current session's outputs, set by setup().
         self._tracker: Optional[SegmentTracker | SpeakerSegmentTracker] = None
+        # Where an earlier run left off, set by resume(): the segments it wrote, and the sample
+        # (and second) of the audio the last one ends at, where the model starts decoding.
+        self._resumed: list[dict] = []
+        self._start_sample = 0
+        self._start_seconds = 0.0
 
     def load_model(self) -> Nemotron:
         cfg = self.config
@@ -62,29 +75,52 @@ class ASRService(WorkerService):
     def output_path(self, session_dir: Path) -> Path:
         return session_dir / "transcript" / "segments.json"
 
+    def resume(self, session_dir: Path) -> None:
+        """Reads the segments an earlier run wrote to segments.json; the model starts decoding
+        where the last one ends. Nothing if there are none."""
+        self._resumed, self._start_sample, self._start_seconds = [], 0, 0.0
+        try:
+            segments = json.loads(self.output_path(session_dir).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        if not segments:
+            return
+        self._resumed = segments
+        self._start_sample = round(segments[-1]["end"] * self._model.sampling_rate)
+        self._start_seconds = self._start_sample / self._model.sampling_rate
+        log.info("resuming after segment %s, from %.3fs", segments[-1]["segment_id"], self._start_seconds)
+
     def open_reader(self, session_dir: Path) -> PcmReader:
-        return PcmReader(session_dir / "audio" / "audio.pcm", self._model.chunk_span)
+        return PcmReader(session_dir / "audio" / "audio.pcm", self._model.chunk_span, start=self._start_sample)
 
     def setup(self, session_dir: Path) -> None:
-        transcript_dir = session_dir / "transcript"
+        path = self.output_path(session_dir)
         cfg = self.config
         if cfg.diarize:
-            self._tracker = SpeakerSegmentTracker(transcript_dir / "segments.json", cfg.segment_pause,
-                                                  cfg.segment_min_length, self._model.token_seconds)
+            self._tracker = SpeakerSegmentTracker(path, cfg.segment_pause, cfg.segment_min_length,
+                                                  self._model.token_seconds, segments=self._resumed,
+                                                  start=self._start_seconds)
         else:
-            self._tracker = SegmentTracker(transcript_dir / "segments.json", cfg.segment_pause,
-                                           cfg.segment_min_length, self._model.chunk_seconds)
+            self._tracker = SegmentTracker(path, cfg.segment_pause, cfg.segment_min_length,
+                                           self._model.chunk_seconds, segments=self._resumed,
+                                           start=self._start_seconds)
         log.info("transcribing %s, writing %s", session_dir / "audio" / "audio.pcm", self._tracker.path)
         self._model.start()
 
     def save(self, inputs: dict, outputs: dict[str, Any]) -> None:
+        # The model's times count from where it started decoding: shifted to the session's.
+        offset = self._start_seconds
+        tracker = self._tracker
+        assert tracker is not None  # set by setup()
         for text, seconds in outputs["fragments"]:
             if text:
-                log.debug("transcribed at %.2fs: %r", seconds, text)
-                self._tracker.add(text, seconds)
+                log.debug("transcribed at %.2fs: %r", seconds + offset, text)
+                tracker.add(text, seconds + offset)
         if "turns" in outputs:
-            self._tracker.add_turns(outputs["turns"])
-        self._tracker.tick(outputs["seconds"])
+            assert isinstance(tracker, SpeakerSegmentTracker)  # turns come with diarize
+            tracker.add_turns([{**turn, "start": turn["start"] + offset, "end": turn["end"] + offset}
+                                     for turn in outputs["turns"]])
+        tracker.tick(outputs["seconds"] + offset)
 
     def finalize_outputs(self) -> None:
         tracker = self._tracker

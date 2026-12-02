@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from common.config import env_getter, parse_bool, parse_list, shared_paths, status_path
+from common.config import env_getter, parse_bool, shared_paths, status_path
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class Config:
         "/run/status/llm_extraction_service.json",
         "/run/status/video_service.json",
     )
-    # Root of the shared volume that holds one folder per session.
+    # Root of the shared volume that holds one directory per session.
     sessions_dir: str = "./sessions"
     # Check the services' heartbeats in the background, logging when one goes up or down.
     monitor: bool = True

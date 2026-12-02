@@ -22,23 +22,30 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from testlog import log
 
 # What video_record_cmd names the chunks and their list.
 CHUNK_LIST = "chunks.csv"
 
+# A reply from the server: (HTTP status, JSON body).
+Reply = tuple[int, dict[str, Any]]
+
 
 def audio_record_cmd(ffmpeg: str, source: Path, out: Path, seconds: Optional[float] = None,
                      realtime: bool = True) -> list[str]:
-    """The ffmpeg command that records `source`'s audio to `out` as the app does: 48 kHz mono
-    AAC in ADTS, written as it is encoded. realtime paces it like a live mic (-re); without
-    it, the file is written as fast as ffmpeg can. seconds: stop after that many."""
+    """The ffmpeg command that records `source`'s audio to `out` as the app does: 16 kHz mono
+    AAC-LC in ADTS, written as it is encoded. realtime paces it like a live mic (-re); without
+    it, the file is written as fast as ffmpeg can. seconds: stop after that many.
+
+    The app (sdtech_app's AudioRecordingEngine / StreamingEngine) records 16 kHz mono and asks
+    its encoder for 128 kbps, more than AAC-LC carries at 16 kHz mono (6144 bits per 1024-sample
+    frame: 96 kbps), so it gets the 96 kbps asked for here."""
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y"]
     if realtime:
         cmd.append("-re")
-    cmd += ["-i", str(source), "-vn", "-ac", "1", "-ar", "48000", "-c:a", "aac", "-b:a", "48k"]
+    cmd += ["-i", str(source), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "96k"]
     if seconds is not None:
         cmd += ["-t", f"{seconds:g}"]
     return cmd + ["-f", "adts", "-flush_packets", "1", str(out)]
@@ -70,7 +77,7 @@ class UploadError(Exception):
 
 
 def request(method: str, url: str, data: Optional[bytes] = None, timeout: float = 15.0,
-            content_type: str = "application/octet-stream") -> tuple[int, dict]:
+            content_type: str = "application/octet-stream") -> Reply:
     """One HTTP request: (status, JSON body). Raises OSError (URLError included) if the server
     can't be reached."""
     req = urllib.request.Request(url, data=data, method=method,
@@ -89,18 +96,18 @@ def request(method: str, url: str, data: Optional[bytes] = None, timeout: float 
 class ServerClient:
     """Starts and stops sessions on the server at `base_url` (e.g. "http://192.168.4.1:8000")."""
 
-    def __init__(self, base_url: str, timeout: float = 60.0):
+    def __init__(self, base_url: str, timeout: float = 60.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def start_session(self) -> tuple[int, dict]:
+    def start_session(self) -> Reply:
         """POST /sessions: (status, reply); 201 with session_id, audio_upload_url, video_upload_url,
         max_audio_bytes, max_video_bytes and services."""
         status, body = request("POST", f"{self.base_url}/sessions", b"", self.timeout)
         log.info("start session -> %s %s", status, body)
         return status, body
 
-    def stop_session(self, session_id: str) -> tuple[int, dict]:
+    def stop_session(self, session_id: str) -> Reply:
         """POST /sessions/<id>/stop, once everything is uploaded: (status, reply); 200 with
         audio_received and video_received, what the server holds."""
         status, body = request("POST", f"{self.base_url}/sessions/{session_id}/stop", b"", self.timeout)
@@ -111,13 +118,13 @@ class ServerClient:
 class _Uploader:
     """What AudioUploader and VideoUploader share: the server's count (`received`) and retries."""
 
-    def __init__(self, url: str, timeout: float, retries: int):
+    def __init__(self, url: str, timeout: float, retries: int) -> None:
         self.url = url
         self.timeout = timeout
         self.retries = retries
         self.received = 0  # the server's count, as of its last reply
 
-    def request(self, method: str, url: str, data: Optional[bytes] = None) -> tuple[int, dict]:
+    def request(self, method: str, url: str, data: Optional[bytes] = None) -> Reply:
         """(HTTP status, JSON body). Raises OSError (URLError included) if the server can't be reached."""
         return request(method, url, data, self.timeout)
 
@@ -129,13 +136,15 @@ class _Uploader:
         self.received = body["received"]
         return self.received
 
-    def _send(self, upload: Callable[[], Optional[tuple[int, dict]]]) -> int:
+    def _send(self, upload: Callable[[], Optional[Reply]]) -> int:
         """Calls upload() (the next upload from `received`; None if there is nothing to upload)
         until there is nothing left, and returns the server's count. Every reply's count is
         taken. A failed upload is retried after a growing pause, and the count asked for again
         first (the server may have stored it, and only the reply was lost)."""
         failures = 0
         while True:
+            code: Optional[int]  # None: the server couldn't be reached
+            body: dict[str, Any]
             try:
                 reply = upload()
                 if reply is None:
@@ -143,9 +152,7 @@ class _Uploader:
                 code, body = reply
             except OSError as exc:
                 code, body = None, {"error": str(exc)}
-            if code in (200, 409, 422):  # 409: the server holds a different count; 422: it skipped the chunk
-                if code == 422:
-                    log.warning("the server skipped a chunk: %s", body.get("error"))
+            if code in (200, 409):  # 409: the server holds a different count
                 self.received = body["received"]
                 failures = 0
                 continue
@@ -181,18 +188,18 @@ class AudioUploader(_Uploader):
     """Uploads `path`, a growing ADTS file, to `url` (start_session's audio_upload_url), at most
     `max_bytes` (start_session's max_audio_bytes) per request."""
 
-    def __init__(self, url: str, path: Path, max_bytes: int = 1024 * 1024, timeout: float = 15.0, retries: int = 5):
+    def __init__(self, url: str, path: Path, max_bytes: int = 1024 * 1024, timeout: float = 15.0, retries: int = 5) -> None:
         super().__init__(url, timeout, retries)
         self.path = Path(path)
         self.max_bytes = max_bytes
 
-    def put(self, offset: int, data: bytes) -> tuple[int, dict]:
+    def put(self, offset: int, data: bytes) -> Reply:
         """One upload (PUT), as is: (status, body). For tests of the protocol itself."""
         return self.request("PUT", f"{self.url}?offset={offset}", data)
 
     def sync(self) -> int:
         """Uploads everything in the file past `received`, at most max_bytes per request."""
-        def upload() -> Optional[tuple[int, dict]]:
+        def upload() -> Optional[Reply]:
             with open(self.path, "rb") as f:
                 f.seek(self.received)
                 data = f.read(self.max_bytes)
@@ -204,7 +211,7 @@ class VideoUploader(_Uploader):
     """Uploads the finished chunks in `chunks_dir` (see video_record_cmd) to `url`
     (start_session's video_upload_url)."""
 
-    def __init__(self, url: str, chunks_dir: Path, timeout: float = 60.0, retries: int = 5):
+    def __init__(self, url: str, chunks_dir: Path, timeout: float = 60.0, retries: int = 5) -> None:
         super().__init__(url, timeout, retries)
         self.chunks_dir = Path(chunks_dir)
 
@@ -216,13 +223,13 @@ class VideoUploader(_Uploader):
             return []
         return [self.chunks_dir / line.split(",")[0] for line in lines if line.strip()]
 
-    def put(self, number: int, data: bytes) -> tuple[int, dict]:
+    def put(self, number: int, data: bytes) -> Reply:
         """One upload (PUT) of chunk `number`, as is: (status, body)."""
         return self.request("PUT", f"{self.url}/{number}", data)
 
     def sync(self) -> int:
         """Uploads every finished chunk past `received`, one per request."""
-        def upload() -> Optional[tuple[int, dict]]:
+        def upload() -> Optional[Reply]:
             chunks = self.finished()
             if self.received >= len(chunks):
                 return None

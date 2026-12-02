@@ -156,7 +156,7 @@ services:
         source: ./hf_cache
         target: /root/.cache/huggingface
 
-  # Web dashboard of a session's ePCR timeline (dashboard/), read-only over the sessions folder.
+  # Web dashboard of a session's ePCR timeline (dashboard/), read-only over the sessions directory.
   # Open http://<jetson-ip>:${DASHBOARD_PORT:-8080}/ in a browser.
   dashboard:
     build:
@@ -215,7 +215,7 @@ services:
     network_mode: host
 
   # Per-service integration tests: each drives one service on its own, without the server,
-  # through a session folder made for that service alone, and checks its output. Needs the service running:
+  # through a session directory made for that service alone, and checks its output. Needs the service running:
   #   docker compose run --rm asr_test       # asr_service
   #   docker compose run --rm video_test     # video_service
   #   docker compose run --rm llm_extraction_test    # llm_extraction_service

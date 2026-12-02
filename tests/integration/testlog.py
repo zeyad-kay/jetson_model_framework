@@ -14,7 +14,8 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import NoReturn, TextIO
+from types import TracebackType
+from typing import NoReturn, Optional, TextIO
 
 FORMAT = "%(asctime)s %(levelname)s %(message)s"
 # The repo's logs/tests: tests/integration/testlog.py -> <repo>/logs/tests (/logs/tests in the containers).
@@ -27,7 +28,7 @@ _stream: TextIO | None = None
 def add_args(parser: argparse.ArgumentParser) -> None:
     default = os.environ.get("TEST_LOG_DIR") or str(DEFAULT_DIR)
     parser.add_argument("--test-log-dir", type=Path, default=Path(default),
-                        help=f"folder for this run's log file (default: $TEST_LOG_DIR or {DEFAULT_DIR})")
+                        help=f"directory for this run's log file (default: $TEST_LOG_DIR or {DEFAULT_DIR})")
 
 
 def setup(name: str, log_dir: Path) -> Path:
@@ -43,7 +44,7 @@ def setup(name: str, log_dir: Path) -> Path:
     log.propagate = False
     _stream = handler.stream
 
-    def excepthook(exc_type, exc, tb):
+    def excepthook(exc_type: type[BaseException], exc: BaseException, tb: Optional[TracebackType]) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             log.error("interrupted")
         else:

@@ -23,7 +23,7 @@ from server.uploads import UploadStore, UploadClosed, UploadOutOfOrder, UploadRe
 log = get_logger(__name__)
 
 # What the stores refuse, as HTTP statuses.
-_REJECTED = {
+_REJECTED: dict[type[UploadRejected], HTTPStatus] = {
     UploadOutOfOrder: HTTPStatus.CONFLICT,  # not where what the server holds ends
     UploadClosed: HTTPStatus.GONE,  # the stream has finished
 }
@@ -34,13 +34,13 @@ class Api:
     max_video_bytes is refused. `services` says which model services are up."""
 
     def __init__(self, sessions: SessionManager, services: WorkerServiceManager, max_audio_bytes: int,
-                 max_video_bytes: int):
+                 max_video_bytes: int) -> None:
         self._sessions = sessions
         self._services = services
         self._max_audio_bytes = max_audio_bytes
         self._max_video_bytes = max_video_bytes
         # Every URL we serve.
-        self.routes = [
+        self.routes: list[Route] = [
             Route("POST", "/sessions",
                   "Starts a session (ending the one active), and says where to upload its audio and video.",
                   self.start_session),

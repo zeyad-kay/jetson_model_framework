@@ -92,7 +92,7 @@ class Sam3(StreamingModel, metaclass=SingletonMeta):
         self._frame_idx = 0
 
     @staticmethod
-    def _pop_cached_frames(session, old_idx: int) -> None:
+    def _pop_cached_frames(session: Any, old_idx: int) -> None:
         """Drop the per-frame state of frame old_idx, which the tracker no longer reads.
 
         In streaming mode the session otherwise keeps every frame's pixels and outputs,

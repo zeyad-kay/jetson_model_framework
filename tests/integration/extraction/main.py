@@ -60,6 +60,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))  # tests/integration, for harness.py
@@ -71,7 +72,7 @@ GROUND_TRUTH = HERE / "ground_truth"
 
 # The categories the service writes a <category>.json for (llm_extraction_service/model.py);
 # Each a list of items, in the service's output and in the ground truth.
-CATEGORIES = ("medications", "interventions", "vital_signs", "mechanism_of_injury", "demographics", "medical_history",
+CATEGORIES: tuple[str, ...] = ("medications", "interventions", "vital_signs", "mechanism_of_injury", "demographics", "medical_history",
               "patient_condition")
 
 # Scoring: two quotes count as the same mention when their words overlap at least QUOTE_MATCH
@@ -113,7 +114,7 @@ def segments_feed(segments: list[dict], interval: float) -> harness.Feed:
     return feed
 
 
-def read_json(path: Path):
+def read_json(path: Path) -> Any:
     """The JSON in path; None if it is missing or not JSON."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -124,21 +125,21 @@ def read_json(path: Path):
 ADMINISTRATIONS = "medication_administrations"
 
 
-def load_extractions(folder: Path) -> dict:
+def load_extractions(directory: Path) -> dict:
     """{category: records} from extractions/<category>.json, and the medication administrations
     (extractions/medication_administrations.json, when there is one); a missing or unreadable
     file counts as empty."""
-    out = {c: read_json(folder / f"{c}.json") or [] for c in CATEGORIES}
-    if (folder / f"{ADMINISTRATIONS}.json").is_file():
-        out[ADMINISTRATIONS] = read_json(folder / f"{ADMINISTRATIONS}.json") or []
+    out = {c: read_json(directory / f"{c}.json") or [] for c in CATEGORIES}
+    if (directory / f"{ADMINISTRATIONS}.json").is_file():
+        out[ADMINISTRATIONS] = read_json(directory / f"{ADMINISTRATIONS}.json") or []
     return out
 
 
-def bad_categories(extractions) -> list[str]:
+def bad_categories(extractions: Any) -> list[str]:
     """Categories missing or not a list of records, {"segment": int, "extractions": [{...}, ...]}."""
     if not isinstance(extractions, dict):
         return list(CATEGORIES)
-    def is_record(r) -> bool:
+    def is_record(r: Any) -> bool:
         return (isinstance(r, dict) and isinstance(r.get("segment"), int)
                 and isinstance(r.get("extractions"), list) and all(isinstance(it, dict) for it in r["extractions"]))
     return [c for c in CATEGORIES
@@ -153,7 +154,7 @@ def extracted(extractions: dict, category: str) -> list[dict]:
     return [it for r in extractions.get(category) or [] for it in r.get("extractions") or [] if isinstance(it, dict)]
 
 
-def quotes(item: dict) -> list[str]:
+def quotes(item: dict) -> list[str | None]:
     """An item's quotes as text, whether each is text or a {"text", "time"} object."""
     return [q.get("text") if isinstance(q, dict) else q for q in item.get("quotes") or []]
 
@@ -173,7 +174,7 @@ def value_of(item: dict, fields: tuple[str, ...]) -> frozenset[str]:
     return nums or words(text)
 
 
-def words(text) -> frozenset[str]:
+def words(text: Any) -> frozenset[str]:
     """The lowercase alphanumeric words of text, as a set."""
     return frozenset(re.findall(r"[a-z0-9]+", str(text or "").lower()))
 
@@ -289,7 +290,7 @@ def metrics(counts: dict, truth_dir: Path) -> dict:
 
 def with_ratios(n: dict, found_with_value: int | None = None) -> dict:
     """Counts with their precision, recall, F1, and kind and value agreement."""
-    def div(a, b):
+    def div(a: float | None, b: float | None) -> float | None:
         return round(a / b, 4) if a is not None and b else None
     precision, recall = div(n["supported"], n["extracted"]), div(n["found"], n["truth"])
     # None only when there is nothing on either side; nothing extracted against some truth is 0.
@@ -316,20 +317,20 @@ def service_counts(log_file: Path, session_id: str) -> dict | None:
     return None
 
 
-def write_metrics(folder: Path, result: dict | None, service: dict | None) -> None:
-    """Writes the score and the service's counts to folder/metrics.json, next to the extractions."""
-    path = folder / "metrics.json"
+def write_metrics(directory: Path, result: dict | None, service: dict | None) -> None:
+    """Writes the score and the service's counts to directory/metrics.json, next to the extractions."""
+    path = directory / "metrics.json"
     harness.write_json_atomic(path, {**(result or {}), "service": service})
     log.info(f"metrics written to {path}")
 
 
 def verify(session_dir: Path, session_id: str, checks: harness.Checks,
            segments: list[dict], log_file: Path, truth_dir: Path) -> None:
-    folder = session_dir / "extractions"
+    directory = session_dir / "extractions"
 
     # --- <category>.json: each category's records ---
-    extractions = {c: read_json(folder / f"{c}.json") for c in CATEGORIES}
-    administrations = read_json(folder / f"{ADMINISTRATIONS}.json")
+    extractions = {c: read_json(directory / f"{c}.json") for c in CATEGORIES}
+    administrations = read_json(directory / f"{ADMINISTRATIONS}.json")
     bad = bad_categories(extractions)
     if not checks.check(not bad, "a <category>.json of records for every category"
                         + (f" (missing or malformed: {bad})" if bad else "")):
@@ -341,11 +342,11 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks,
     order = [s["segment_id"] for s in segments]
     problems = []
     for c in CATEGORIES:
-        ids = [r["segment"] for r in extractions[c]]
-        if any(i not in by_id for i in ids):
-            problems.append(f"{c}: records for segments that weren't fed: {[i for i in ids if i not in by_id]}")
-        elif [i for i in order if i in ids] != ids:
-            problems.append(f"{c}: records out of segment order or repeated: {ids}")
+        segment_ids = [r["segment"] for r in extractions[c]]
+        if any(i not in by_id for i in segment_ids):
+            problems.append(f"{c}: records for segments that weren't fed: {[i for i in segment_ids if i not in by_id]}")
+        elif [i for i in order if i in segment_ids] != segment_ids:
+            problems.append(f"{c}: records out of segment order or repeated: {segment_ids}")
         if any(not r["extractions"] for r in extractions[c]):
             problems.append(f"{c}: an empty record")
     checks.check(not problems, "every record is for an input segment, in order, and not empty"
@@ -365,9 +366,11 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks,
                  + (f" (not: {outside[:5]})" if outside else ""))
 
     # --- medications: actions on administrations, and their merged state ---
-    ids, bad_refs, repeated = set(), [], []
+    ids: set[Any] = set()
+    bad_refs: list[tuple[Any, Any, Any]] = []
+    repeated: list[Any] = []
     for r in extractions["medications"]:
-        new_ids = set()
+        new_ids: set[Any] = set()
         for it in r["extractions"]:
             if it.get("action") in ("given", "started"):
                 if it.get("id") in ids | new_ids:
@@ -387,11 +390,11 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks,
 
     # --- progress.json: the last segment taken in ---
     final = segments[-1]
-    progress = read_json(folder / "progress.json")
+    progress = read_json(directory / "progress.json")
     checks.check(progress == {"segment": final["segment_id"], "start": final["start"], "end": final["end"]},
                  f"progress.json names the last segment ({final['segment_id']}); got {progress}")
 
-    checks.check((folder / "extractions.done").is_file(), "extractions.done was created")
+    checks.check((directory / "extractions.done").is_file(), "extractions.done was created")
 
     # --- the model's answers, against the ground truth (a report, never a failure) ---
     result = score(extractions, truth_dir)
@@ -401,7 +404,7 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks,
     if service:
         log.info(f"service log: extracted {service['segments']} segments, {service['unparseable_replies']} unparseable"
                  f" model replies, {service['validation_errors']} validation errors (invalid items, quotes not found)")
-    write_metrics(folder, result, service)
+    write_metrics(directory, result, service)
 
 
 def main() -> None:
@@ -420,10 +423,10 @@ def main() -> None:
     harness.setup_log("llm_extraction_service", args)
 
     if args.score is not None:
-        folder = args.score / "extractions"
-        harness.require_file(folder / "progress.json")
-        result = score(load_extractions(folder), args.ground_truth)
-        write_metrics(folder, result, service_counts(args.log_file, args.score.name))
+        directory = args.score / "extractions"
+        harness.require_file(directory / "progress.json")
+        result = score(load_extractions(directory), args.ground_truth)
+        write_metrics(directory, result, service_counts(args.log_file, args.score.name))
         return
 
     segments = load_segments(harness.require_file(args.segments_file))

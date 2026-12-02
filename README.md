@@ -48,11 +48,11 @@ uses its default from the service's `config.py`. Restart the affected services a
 | `HF_TOKEN` | *(empty)* | Hugging Face token; its account needs access to `facebook/sam3`. No service reads it: Compose puts it in every container's environment, where the Hugging Face library picks it up when downloading weights |
 | `SAMPLING_RATE` | `16000` | audio sample rate (Hz) of the recording; read by the server and the ASR |
 | `LOG_LEVEL` | `INFO` | log level of every service |
-| `SESSIONS_DIR` | `/sessions` | session folders, inside the containers (`./sessions` on the host) |
+| `SESSIONS_DIR` | `/sessions` | session directories, inside the containers (`./sessions` on the host) |
 | `LOGS_DIR` | `/logs` | one `<service>.log` per service, inside the containers (`./logs` on the host) |
 | `STATUS_DIR` | `/run/status` | the model services' heartbeats (`<service>.json`), which the server reads, inside the containers (`./run` on the host) |
 | `SESSION_MAX_AGE` | `86400` | the model services pick up sessions created at most this many seconds ago |
-| `SESSION_ABANDON_TIMEOUT` | `1800` | a model service gives up on a session whose input isn't marked complete once nothing in the session's folder has changed for this many seconds, and marks its output `abandoned` |
+| `SESSION_ABANDON_TIMEOUT` | `1800` | a model service gives up on a session whose input isn't marked complete once nothing in the session's directory has changed for this many seconds, and marks its output `abandoned` |
 
 **Server** (`SERVER_`)
 
@@ -85,7 +85,7 @@ uses its default from the service's `config.py`. Restart the affected services a
 | `LLM_EXTRACTION_MODEL` | `Qwen/Qwen3-4B-Instruct-2507` | per-segment extraction model |
 | `LLM_EXTRACTION_POLL_INTERVAL` | `0.5` | seconds between checks for new segments |
 | `LLM_EXTRACTION_LINK` | `true` | attach ATC / ICD-10-PCS codes to extracted entities (`llm_extraction_service/terminology_linker.py`); needs a code index in `llm_extraction_service/terminology/index` that isn't in the repo, so set it to `false` until the index is in place |
-| `LLM_EXTRACTION_DIR` | *(not set: the `llm_extraction_service/` folder)* | the service's folder; the code index is read from `<LLM_EXTRACTION_DIR>/terminology/index` |
+| `LLM_EXTRACTION_DIR` | *(not set: the `llm_extraction_service/` directory)* | the service's directory; the code index is read from `<LLM_EXTRACTION_DIR>/terminology/index` |
 | `LLM_EXTRACTION_PROMPTS_DIR` | *(not set: `<LLM_EXTRACTION_DIR>/prompts`)* | prompts: `separated/<category>.txt` (one prompt per category, named after it: one model call per prompt, given the category's earlier records and the new segment, and returning only what the new segment states; a file named after no category, or a category with no file, fails at startup; the demographics and mechanism of injury calls stop once those are complete), `_shared.yaml` for the fragments they use (a placeholder with no fragment fails at startup) |
 
 **Video** (`VIDEO_`)
@@ -125,7 +125,7 @@ them outside the containers, so they're downloaded again whenever a container is
 
 The server uses host networking: clients (the phone, on the Jetson's network) reach it at the
 Jetson's address on port **8000** (HTTP). Code under `common/` and each
-service folder is mounted into the containers, so `docker compose restart <service>` picks up
+service directory is mounted into the containers, so `docker compose restart <service>` picks up
 edits; Dockerfile changes need `docker compose build` first.
 
 To check the whole pipeline end to end, see [Testing the live stack](#testing-the-live-stack);
@@ -143,7 +143,7 @@ docker compose down
 phone ──HTTP :8000──▶ server ──▶ sessions/<id>/session.json ──▶ asr_service / llm_extraction_service /
         │               │           (and the done markers)        video_service
         │  AAC ─────────┼──▶ audio/audio.aac ──▶ ffmpeg (decode) ──▶ audio/audio.pcm
-        └─ MP4 chunks ──┴──▶ ffmpeg (remux) ──▶ video/video.ts
+        └─ MP4 chunks ──┴──▶ video/chunks/<n>.mp4 ──▶ ffmpeg (remux) ──▶ video/video.ts
 ```
 
 1. The client sends `POST /sessions` (see [Client API](#client-api)). The server creates
@@ -179,19 +179,19 @@ PUT  /sessions/<id>/video/<n>          body: video chunk n (from 0), a whole MP4
 GET  /sessions/<id>/video              how many video chunks the server holds
 ```
 
-A request no route takes gets `404` with the routes there are (`405` if its URL is another
-method's). A refused request's reply has `"error"`.
+A request no route takes gets `404` (`405` if its URL is another method's). A refused request's reply has `"error"`.
 
 **Sessions.** The server runs one session at a time.
 
 | Request | Reply |
 |---|---|
 | `POST /sessions` | `201 {"session_id", "audio_upload_url", "video_upload_url", "max_audio_bytes", "max_video_bytes", "services"}`. The URLs use the address the client reached the server at; `max_audio_bytes` / `max_video_bytes` are the most bytes one audio upload / one video chunk may hold (`SERVER_UPLOAD_MAX_AUDIO_BYTES` / `SERVER_UPLOAD_MAX_VIDEO_BYTES`); `services` says which model services are up (one that is down picks the session up once it is back). A session still active is ended first, as if stopped. `500 {"error"}` if it couldn't be started |
-| `POST /sessions/<id>/stop` | `200 {"session_id", "audio_received", "video_received"}`: what the server holds of each. `409` if the session isn't the active one (it was stopped, or another has started since), `404` if the server doesn't know it |
+| `POST /sessions/<id>/stop` | `200 {"session_id", "audio_received", "video_received"}`: what the server holds of each, once both recordings are finished. `409` if the session isn't the active one (it was stopped, or another has started since), `404` if the server doesn't know it |
 
 The client stops a session only once it has uploaded everything it recorded, including any
-backlog from a network drop. The stop ends both uploads with what the server holds, marks each
-recording complete `ok` (`failed` if it couldn't be written), and its reply's counts let the
+backlog from a network drop. The stop ends both streams with what the server holds, waits for
+the server to finish converting them, marks each recording complete `ok` (`failed` if it
+couldn't be written), and replies; the reply's counts let the
 client check them against what it uploaded; uploads after it get `410`. If the server is
 stopped during a session, the session ends the same way. Requests about a session from an
 earlier run of the server get `404`: if that run was cut off by a crash or a kill, it marked
@@ -200,13 +200,13 @@ the session `aborted` when it started again.
 **Uploads.** Every upload reply is JSON with `received`, what the server holds: bytes of audio,
 chunks of video (so also the number of the next chunk). It is the client's pointer for each:
 the client never moves it itself, but sets it to the `received` of every reply, so a reply that
-was lost costs nothing but a retry. One request at a time per stream keeps each in order.
+was lost costs nothing but a retry. Each upload must start exactly at `received`: one request
+at a time per stream keeps each in order.
 
 | Reply | When |
 |---|---|
-| `200 {"received"}` | stored: on disk, synced, and appended to the recording the services read, when the reply is sent. Also for a retry: what the server holds already is skipped, so nothing is stored twice |
-| `409 {"error", "received"}` | past the end of what the server holds: a gap. Upload from `received` |
-| `422 {"error", "received"}` | (video) the chunk isn't a readable MP4 with a video stream. It is skipped, kept as `video/rejected/<n>.mp4`, and counted: go on from `received` |
+| `200 {"received"}` | stored as uploaded (`audio/audio.aac`, `video/chunks/<n>.mp4`), on disk and synced, when the reply is sent; then converted, in order, into the recording the services read |
+| `409 {"error", "received"}` | not where what the server holds ends: a gap, or a retry of what it holds already (its reply was lost). The server replies before taking the body (it reads and drops it, then closes the connection). Upload from `received` |
 | `400 {"error"}` | a missing or bad `offset` or chunk number, or a bad `Content-Length` |
 | `411 {"error"}` / `413 {"error", "max_bytes"}` | no `Content-Length` / more than `max_audio_bytes` or `max_video_bytes` (from `POST /sessions`) |
 | `404 {"error"}` | no such session (in this run of the server) |
@@ -225,12 +225,15 @@ in one go. Any sample rate and bitrate; 48 kbps mono is plenty for speech.
 
 **Video** is a series of self-contained MP4 files ("chunks"), numbered from 0, each starting on
 a keyframe (Android: `MediaRecorder.setNextOutputFile` moves on to the next file without a gap;
-iOS: a new `AVAssetWriter` per chunk). The server remuxes each to MPEG-TS without re-encoding,
-its timestamps carrying on from where the chunk before ended, and appends it to
-`video/video.ts`. Only the first video stream is kept: the audio comes from the audio upload.
+iOS: a new `AVAssetWriter` per chunk). The server stores each as `video/chunks/<n>.mp4` before
+it replies, then remuxes it to MPEG-TS without re-encoding, its timestamps carrying on from
+where the chunk before ended, and appends it to `video/video.ts`. Only the first video stream
+is kept: the audio comes from the audio upload. A chunk that isn't a readable MP4 with a video
+stream is still taken and counted (`200`), but the remux skips it and keeps it as
+`video/rejected/<n>.mp4`.
 A chunk can be of any length and size up to `max_video_bytes`; a few to 20 seconds is usual.
 
-The client loop (`tests/integration/client.py` is a reference client: `ServerClient` for the
+The client loop (`tests/integration/server/client.py` is a reference client: `ServerClient` for the
 sessions, `AudioUploader` and `VideoUploader` for the uploads):
 
 ```
@@ -281,8 +284,8 @@ Each marker's status is about its own file: a service whose input ended `aborted
 
 The dashboard reads every marker to show a session's state (see [Dashboard](#dashboard)).
 
-Each service also uses its own marker to tell which sessions it still has to do (see
-below); deleting it makes the service redo the session.
+Each service also uses its own marker to tell whether it still has work in the newest
+session (see below).
 
 ## Services
 
@@ -291,27 +294,42 @@ below); deleting it makes the service redo the session.
 | `server` | the client's commands and uploads | `audio/audio.aac` (as uploaded) → `audio/audio.pcm` → `audio.mp3`, `video/video.ts` (the uploaded chunks, remuxed) → `video.mp4` | none (CPU-only) |
 | `asr_service` | `audio/audio.pcm` | `transcript/segments.json` (`[{"segment_id", "start", "end", "text": [{"word", "start", "end", "speaker"}]}, ...]`; `speaker` numbers the session's speakers from 0 in order of arrival, `null` if no one was heard yet, and is there only with `ASR_DIARIZE`) | `nvidia/nemotron-3.5-asr-streaming-0.6b`, with `nvidia/Nemotron-3-Diarization` |
 | `llm_extraction_service` | `transcript/segments.json` | the ePCR as a log of per-segment records: `extractions/<category>.json` (one file per category: `medications`, `interventions`, `vital_signs`, `mechanism_of_injury`, `demographics`, `medical_history`, `patient_condition` (complaints, mental status, abnormal findings and suspected injuries, each with its clinical name and body site when stated); `[{"segment", "extractions": [...]}, ...]`, a record for each segment that stated something new for the category; each validated against `llm_extraction_service/schema.py`, with each quote a `{"text", "time"}` object; medications are actions on administrations, a bolus given or an infusion started, each with an id, then updated by id: details stated later, a new rate, stopped), `medication_administrations.json` (each administration's current state, merged from those actions) and `progress.json` (the last segment taken in), then `extractions.done` when the session's last segment is in | `Qwen/Qwen3-4B-Instruct-2507` |
-| `video_service` | `video/video.ts` | `video/wounds/*.jpg` and `*.box` | `facebook/sam3` |
+| `video_service` | `video/video.ts` | `video/wounds/*.jpg` and `*.box`, and `video/progress.json` (how far it got) | `facebook/sam3` |
 | `dashboard` | `extractions/<category>.json`, `medication_administrations.json` and `progress.json`, `video/wounds/`, and the done markers (read-only) | a web page on port 8080 | none (CPU-only) |
 
 The services find their sessions on disk; nothing tells them a session started or
-ended. The shared service logic is `WorkerService` in `common/service.py`. It works through
-the pending sessions one at a time, oldest first. A session is pending if:
-- it has `session.json`, at most `SESSION_MAX_AGE` seconds old;
+ended. The shared service logic is `WorkerService` in `common/service.py`. The server
+records one session at a time, so a service only ever works on the newest session (the
+directory with the newest `session.json`): the live one, or the last one recorded. It works on
+it if:
+- its `session.json` is at most `SESSION_MAX_AGE` seconds old;
 - its `services` list (if any) names the service;
 - the service's own output marker is missing (`segments.json.done`, `extractions.done`,
   `wounds.done`).
 
-So a service that was down catches up on the sessions it missed. A session is tried once
-per run of the service. On shutdown (`docker compose stop`), a service ends its current
-session without marking it if its input wasn't complete, and redoes it on its next run.
+Older sessions are never picked up, finished or not. A session the service is already
+working on is still finished if a newer one starts meanwhile. A session is tried once per
+run of the service.
+
+A service that crashed, or was stopped (`docker compose stop`, which ends its session
+without marking it if its input wasn't complete), takes up the newest session again when
+it comes back, whether it is still live or done recording. It carries on where it left
+off instead of starting over:
+
+| Service | Carries on from |
+|---|---|
+| `asr_service` | the end of the last segment in `segments.json`: those segments are kept, and the model decodes the audio from there as a new stream. The words of the segment that was still open are transcribed again. With `ASR_DIARIZE`, the diarizer starts over too, so the speakers are numbered again from 0 and a speaker's number may differ from before. |
+| `llm_extraction_service` | the segment after the one `extractions/progress.json` names, with the records in the category files. A complete category that had stopped being prompted is prompted again until it has been quiet for long enough again. |
+| `video_service` | the frame after the last one `video/progress.json` counts (`{"frames", "seconds", "saved", "best_score", "best_seconds"}`). The video is decoded from its start again, but the frames before are not segmented. |
+
+To redo the newest session from scratch, delete the service's outputs and its marker.
 
 A session whose input is never marked complete can't hold the services up for good:
 - When the server starts, it marks the recordings a previous run left unfinished (a
   session with no `audio.pcm.done` or `video.ts.done`) `aborted` (`abort_unfinished` in
   `server/sessions.py`), so the services finish those sessions.
 - A service gives up on its session once its reader has had nothing new and nothing in the
-  session's folder has changed for `SESSION_ABANDON_TIMEOUT` seconds, and marks its output
+  session's directory has changed for `SESSION_ABANDON_TIMEOUT` seconds, and marks its output
   `abandoned`. For when the writer is gone and the server doesn't restart, e.g. an
   integration test that was killed. A live session's recordings keep growing, so it
   never looks idle.
@@ -331,7 +349,7 @@ Every session runs in the same steps:
 | `setup(session_dir)` | opens the session's outputs and starts the model (`model.start()`) |
 | `poll()` | the reader's next input, or `None`; raises `SessionDrained` once the reader finds the input finished (its upstream marked it complete), once the session is given up on, or at shutdown once the reader has nothing new |
 | `predict(inputs)` | runs the model on that input (`model.predict(inputs)`) |
-| `save(inputs, outputs)` | writes what it produced to the session folder |
+| `save(inputs, outputs)` | writes what it produced to the session directory |
 | `cleanup()` | stops the model (`model.stop()`), calls `finalize_outputs()` (a no-op unless the service overrides it; the ASR closes its transcript files and writes the last segment) and marks `output_path(session_dir)` complete (its output marker, `session_status`: `"failed"` after a failure, `"abandoned"` if the session was given up on, else `"ok"`; none if shutdown interrupted the session), after the reader is closed; always runs |
 
 `poll`, `predict` and `save` repeat until the session drains. `poll`, `predict` and `cleanup` are
@@ -349,14 +367,14 @@ Each service's reader and model:
 ## Layout
 
 ```
-server/                   the client's HTTP API (api.py: the routes; listener.py: HTTP), sessions (sessions.py), uploads (uploads.py), service heartbeats (services.py)
+server/                   the client's HTTP API (api.py: the routes; listener.py: HTTP), sessions (sessions.py), uploads (uploads.py: the raw stores; converters.py: decoding and remuxing them), service heartbeats (services.py)
 asr_service/              streaming speech recognition and diarization, segmented at speaker turns, sentence ends and pauses
 llm_extraction_service/   live ePCR, extracted per segment (prompts/, terminology_linker.py, terminology/index)
 video_service/            SAM 3 video segmentation
 dashboard/                web dashboard of a session's ePCR timeline (server.py, epcr.py, static/)
 common/                   shared WorkerService, StreamingModel, config, logging, file helpers
 tests/                    unit tests (unit/), mock streaming client (e2e/), per-service integration tests (integration/), their Dockerfile
-sessions/                 one folder per session (created at runtime)
+sessions/                 one directory per session (created at runtime)
 logs/                     one log file per service
 ```
 
@@ -370,7 +388,7 @@ and re-reads it every 2 s, so the page follows a session as it is recorded.
 its earliest quote, demographics show their latest statement and the mechanism of injury its
 latest description, and medications come from their administrations, so an infusion is a bar
 from when it was started to when it was stopped (or to the latest segment while it runs).
-It only reads the sessions folder, and the page loads nothing from the internet.
+It only reads the sessions directory, and the page loads nothing from the internet.
 
 - **Header:** sex and age (`demographics`), the mechanism of injury with when it was reported
   and its first quote, and the session's state, from its done markers: **Recording** until
@@ -380,7 +398,7 @@ It only reads the sessions folder, and the page loads nothing from the internet.
   seconds shows as **Stalled** (a service may be down). A marker whose status isn't `ok`
   (`failed`, `abandoned`, `aborted`) is added to the badge, e.g. *Done · extraction failed*,
   and turns it amber; its tooltip lists what the session still waits for and every problem.
-  Only folders with a `session.json` are listed.
+  Only directories with a `session.json` are listed.
 - **Download** (top right): once the session has stopped recording, downloads
   `session-<id>.zip` with the recordings the server exported (`audio.mp3`, `video.mp4`;
   whichever exist). Until then the button is disabled, and its tooltip says why. The server
@@ -506,27 +524,28 @@ run it from a checkout of this repository (or pass `--audio-file` / `--video-fil
 
 `tests/unit/` tests the services' logic without models or GPUs: the `WorkerService` session
 loop, the extraction and video services (with fake models), the extraction model's and Sam3's
-per-session steps (with the model stubbed), and the video service's `FrameReader`. They need
-Python, pytest, numpy and Pillow, so they run on the host:
+per-session steps (with the model stubbed), the video service's `FrameReader`, and the server's
+API, upload stores and converters. There is a directory per service (`tests/unit/asr_service/`,
+`server/`, ..., and `common/` for what the services share), with a file per part of it
+(`test_asr_reader.py`, `test_asr_model.py`, ...). Run them in the tests image (`docker compose
+--profile test build e2e_test`), which has everything they need: pytest, numpy, Pillow and a
+full ffmpeg (the server's), with no GPU:
 
 ```bash
-python3 -m pytest tests/unit
+docker run --rm -v "$PWD":/repo -w /repo --entrypoint python3 jetson_model_framework-tests \
+    -m pytest -p no:cacheprovider tests/unit
 ```
 
-The `FrameReader` tests decode real H.264 with ffmpeg, and two upload tests decode real AAC and
-remux real H.264, which the host's minimal ffmpeg can't, so they skip there; run them in the video service's image (no GPU needed):
-
-```bash
-docker run --rm -v "$PWD":/repo -w /repo --entrypoint python3 \
-    jetson_model_framework-video_service -m pytest -p no:cacheprovider tests/unit
-```
+They also run on the host (`python3 -m pytest tests/unit`, with pytest, numpy and Pillow), but
+the tests that need a full ffmpeg skip there: the `FrameReader` tests and two upload tests, which
+decode real AAC and H.264.
 
 ## Integration tests
 
 Each model service has an integration test in `tests/integration/<test>/`: `main.py` (the test),
 `inputs/` (what it feeds the service) and `ground_truth/` (what the output is compared
 against). A test drives one service on its own, without the server. It creates a session
-folder the way the server does, with a `session.json` naming only that service, so the
+directory the way the server does, with a `session.json` naming only that service, so the
 others leave it alone. It then writes the service's input into it as it would arrive live,
 marks the input complete, waits for the service to finish and checks its output. Shared code is in `tests/integration/harness.py`.
 
@@ -534,7 +553,7 @@ marks the input complete, waits for the service to finish and checks its output.
 |---|---|---|---|
 | `docker compose run --rm asr_test` | `asr_service` | `asr/inputs/audio.mp3`, in real time | transcript word error rate against the ground truth (at most `--max-wer`, 0.15 by default) and segment boundaries |
 | `docker compose run --rm video_test` | `video_service` | `video/inputs/video.mp4`, in real time | `video/wounds/*.jpg` frames were written, each with a `.box` file of bounding boxes |
-| `docker compose run --rm server_test` | `server` | `asr/inputs/audio.mp3`, recorded to AAC, and `video/inputs/video_short.mp4` (looped), recorded to 2 s MP4 chunks (`--chunk-seconds`), in real time for 6 s at a time (`--seconds`) and uploaded every 2 s (`--upload-interval`), as the phone app does | `404` with the routes for an unknown URL, `405` for another method's, `404` for an unknown session; for a session: the start's reply, `session.json` and the subfolders, then after the stop the 6 s of 16 kHz audio in `audio.pcm` and every recorded frame in `video.ts`, both marked `ok`, `audio.mp3` and `video.mp4` exported; the upload replies for audio and video (a retry, a gap, a bad offset, an unreadable chunk, an unknown session, an upload after the end); starting a session while one is active ending that one first, and stopping a session that isn't active refused |
+| `docker compose run --rm server_test` | `server` | `server/inputs/audio.mp3`, recorded to AAC, and `server/inputs/video.mp4` (looped), recorded to 2 s MP4 chunks (`--chunk-seconds`), in real time for 6 s at a time (`--seconds`) and uploaded every 2 s (`--upload-interval`), as the phone app does | only what needs the deployed server (the API's replies are unit tested): upload URLs at the address it was reached at, and the configured services named in the start's reply and `session.json` on the sessions volume; after the stop, the server holding all of both, `audio.aac` byte for byte the recording and `audio.pcm` byte for byte the recording decoded in one go (6 s of 16 kHz audio) and every recorded frame in `video.ts`, both marked `ok`, `audio.mp3` and `video.mp4` exported; then, for uploads its ffmpeg can't read, audio that isn't AAC marked `failed` and an unreadable MP4 chunk set aside in `video/rejected/`, the video going on without it |
 | `docker compose run --rm llm_extraction_test` | `llm_extraction_service` | `extraction/inputs/segments.json`, one segment every 5 s (`--interval`) | a `<category>.json` of records per category (each for an input segment, in order, not empty), every quote time inside its record's segment, a unique id for each medication administration and an earlier one for each update, `medication_administrations.json` with each once, `progress.json` naming the last segment, `extractions.done`; then a report of the extractions' score against `extraction/ground_truth/` |
 
 ### Run a test
@@ -580,11 +599,11 @@ Options go after the test's name, e.g. `docker compose run --rm llm_extraction_t
 | `llm_extraction_test` | `--interval <s>` | seconds between segments; `0` writes them all at once |
 | `llm_extraction_test` | `--score /sessions/<id>` | only log the score report for an earlier session; the service isn't contacted |
 | `llm_extraction_test` | `--ground-truth <dir>` | score against other ground truth |
-| `server_test` | `--seconds <s>`, `--chunk-seconds <s>` | how long each recording lasts (default 6), and each video chunk (default 2) |
+| `server_test` | `--seconds <s>`, `--chunk-seconds <s>` | how long each recording lasts (default 6), and each video chunk (default 2; at most half the recording) |
 | `server_test` | `--host <ip>`, `--port <n>` | where the server is (default `127.0.0.1:8000`) |
 
 Paths are inside the test container, where `tests/integration/` is at `/tests/integration/`
-and the sessions folder at `/sessions/`.
+and the sessions directory at `/sessions/`.
 
 ### The extraction score
 

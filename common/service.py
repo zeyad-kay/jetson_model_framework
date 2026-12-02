@@ -17,12 +17,12 @@ class SessionDrained(Exception):
     shutting down."""
 
 
-def last_change(folder: Path) -> float:
-    """The newest modification time (Unix time) of folder and everything under it; 0 if it doesn't exist."""
+def last_change(directory: Path) -> float:
+    """The newest modification time (Unix time) of directory and everything under it; 0 if it doesn't exist."""
     newest = 0.0
     try:
-        entries = list(os.scandir(folder))
-        newest = folder.stat().st_mtime
+        entries = list(os.scandir(directory))
+        newest = directory.stat().st_mtime
     except OSError:
         return newest
     for entry in entries:
@@ -37,46 +37,55 @@ def last_change(folder: Path) -> float:
 
 
 class WorkerService(ABC):
-    """What every service (asr, llm, video) runs: the sessions it finds on disk, one at a time.
+    """What every service (asr, llm, video) runs: the session the server is recording, or
+    recorded last.
 
-    run() loads the model once (load_model()), then works through the pending sessions under
-    sessions_dir, oldest first, until shutdown(). A session is pending for this service if
-    its folder has session.json (the server writes it when it creates the session), that
-    file is at most max_session_age seconds old, its "services" list (if any) names this
-    service, and the service has not marked its output complete yet (the done marker of
-    output_path(), see common.io.done_marker). So a service that was down or restarted picks
-    up the sessions it missed, and deleting a session's output marker makes the service redo
-    that session.
+    run() loads the model once (load_model()), then works on the newest session under
+    sessions_dir, until shutdown(). The server records one session at a time, so the newest
+    session (the directory with the newest session.json, which the server writes when it creates
+    the session) is the live one, or the last one recorded. The service works on it if its
+    session.json is at most max_session_age seconds old, its "services" list (if any) names
+    this service, and the service has not marked its output complete yet (the done marker of
+    output_path(), see common.io.done_marker). Older sessions are never picked up, finished
+    or not; but a session the service is working on is finished even if a newer one starts.
+
+    So a service that crashed or was restarted takes up the newest session again, live or
+    recorded, unless it had marked it complete, and carries on where it left off: resume()
+    reads what the earlier run left in the session's outputs, and open_reader() and setup()
+    continue from there. Deleting the newest session's outputs and output marker makes the
+    service redo it.
 
     Each session runs in the same steps in every service:
 
+        resume(session_dir)                read where an earlier run of the session left off
         open_reader(session_dir)           the reader of the session's input
         setup(session_dir)                 open the session's outputs, model.start()
         loop:
             inputs = poll()                the reader's next input (a dict), or None if there is none yet
             outputs = predict(inputs)      run the model on it
-            save(inputs, outputs)          write what it produced to the session folder
+            save(inputs, outputs)          write what it produced to the session directory
         cleanup()                          close the reader, model.stop(), finalize_outputs() and
                                            write the output marker; always runs
 
-    A service implements load_model, output_path, open_reader, setup and save, and
-    finalize_outputs if it has outputs to finish; poll, predict and cleanup are the same for
-    every service. The loop waits poll_interval seconds
-    after a poll() that found nothing. The session ends when the reader finds the input
+    A service implements load_model, output_path, open_reader, setup and save, resume if it
+    can carry on a session an earlier run left unfinished, and finalize_outputs if it has
+    outputs to finish; poll, predict and cleanup are the same for every service. The loop
+    waits poll_interval seconds after a poll() that found nothing. The session ends when the reader finds the input
     finished: its upstream marked it complete (see common.io.done_marker).
 
     If the input never completes (whoever wrote it died without marking it), the service
     gives up on the session once the reader has had nothing new and nothing in the
-    session's folder has changed for abandon_timeout seconds (session_abandoned):
-    cleanup() marks its outputs "abandoned" and the service goes on with the next session.
+    session's directory has changed for abandon_timeout seconds (session_abandoned):
+    cleanup() marks its outputs "abandoned" and the service waits for the next session.
 
     An exception in any step ends the session: it is logged ("session <id> failed"),
-    cleanup() still runs (and marks the outputs failed), and the service goes on with the
-    next session. A session is tried once per run of the service. The session's start and
+    cleanup() still runs (and marks the outputs failed), and the service waits for the next
+    session. A session is tried once per run of the service. The session's start and
     end are logged as "session <id> started" and "session <id> finished".
 
     shutdown() ends the current session once the reader has nothing new, without marking
-    its outputs (session_interrupted), so the service redoes it when it runs again.
+    its outputs (session_interrupted), so the service resumes it when it runs again (if it
+    is still the newest).
 
     If status_path is set, the service writes its heartbeat there every heartbeat_interval
     seconds: {"service", "pid", "state" ("loading", "idle", "working" or "stopped"),
@@ -96,18 +105,18 @@ class WorkerService(ABC):
         self._scan_interval = scan_interval  # seconds between looks for a pending session
         self._heartbeat_interval = heartbeat_interval
         self._shutdown_event = threading.Event()
-        self._model = None
+        self._model: Any = None  # load_model()'s, once run() has loaded it
         self._attempted: set[str] = set()  # sessions this run has worked on: never retried
         self._state = "loading"
         self._session_id: Optional[str] = None
         self._status_lock = threading.Lock()
-        # The current session's folder and reader, and how the session went.
+        # The current session's directory and reader, and how the session went.
         self._current_dir: Optional[Path] = None
-        self._reader = None
+        self._reader: Any = None  # open_reader()'s
         self._session_failed = False  # whether a step of the current session raised
         self._input_finished = False  # whether the input will give no more (finished, or given up on)
         self._input_abandoned = False  # whether the service gave up waiting for the input
-        self._last_activity = 0.0  # the last new input, or change in the session's folder, seen (Unix time)
+        self._last_activity = 0.0  # the last new input, or change in the session's directory, seen (Unix time)
 
     # --- the steps each service implements -------------------------------------------
 
@@ -117,9 +126,18 @@ class WorkerService(ABC):
 
     @abstractmethod
     def output_path(self, session_dir: Path) -> Path:
-        """The session's output (a file or a folder). cleanup() marks it complete once the service
+        """The session's output (a file or a directory). cleanup() marks it complete once the service
         is done with the session (its output marker, common.io.done_marker of it); the session is
         pending until the marker exists."""
+
+    def resume(self, session_dir: Path) -> None:
+        """Reads what an earlier run of the service left in the session's outputs, which it did
+        not mark complete (it crashed, or was shut down), so that open_reader() and setup()
+        carry on from there instead of starting over. Called before open_reader(), every
+        session; the outputs may not exist yet.
+
+        Does nothing unless a service overrides it: the session starts over.
+        """
 
     @abstractmethod
     def open_reader(self, session_dir: Path) -> Any:
@@ -166,7 +184,7 @@ class WorkerService(ABC):
 
     @abstractmethod
     def save(self, inputs: dict, outputs: Any) -> None:
-        """Writes one prediction's outputs to the session folder."""
+        """Writes one prediction's outputs to the session directory."""
 
     def finalize_outputs(self) -> None:
         """Finishes the session's outputs before the output marker is written: closes the files
@@ -188,6 +206,7 @@ class WorkerService(ABC):
             self._model.stop()
         self.finalize_outputs()
         if not self.session_interrupted:
+            assert self._current_dir is not None  # cleanup() only runs in a session
             write_done(self.output_path(self._current_dir), self.session_status)
 
     # --- the session lifecycle, shared by every service --------------------------------
@@ -215,7 +234,7 @@ class WorkerService(ABC):
     @property
     def session_interrupted(self) -> bool:
         """Whether shutdown() ended the current session before its input finished; cleanup()
-        then leaves the outputs unmarked, so the session is redone when the service runs again."""
+        then leaves the outputs unmarked, so the next run of the service resumes the session."""
         return self._shutdown_event.is_set() and not self._input_finished
 
     def shutdown(self) -> None:
@@ -253,34 +272,34 @@ class WorkerService(ABC):
         return self._sessions_dir / session_id
 
     def _next_session(self) -> Optional[str]:
-        """The oldest pending session (see the class docstring), or None."""
-        now = time.time()
-        pending = []
+        """The newest session, if the service has work in it (see the class docstring), or None."""
         try:
-            folders = list(self._sessions_dir.iterdir())
+            directories = list(self._sessions_dir.iterdir())
         except FileNotFoundError:
             return None
-        for folder in folders:
-            if folder.name in self._attempted:
-                continue
-            info_path = folder / "session.json"
+        sessions = []
+        for directory in directories:
             try:
-                created = info_path.stat().st_mtime
+                sessions.append((directory.joinpath("session.json").stat().st_mtime, directory.name))
             except (FileNotFoundError, NotADirectoryError):
                 continue
-            if now - created > self._max_session_age or done_marker(self.output_path(folder)).exists():
-                continue
-            try:
-                services = json.loads(info_path.read_text(encoding="utf-8")).get("services")
-            except (OSError, ValueError, AttributeError):
-                continue  # half-written: next time
-            if services is not None and self.name not in services:
-                continue
-            pending.append((created, folder.name))
-        return min(pending)[1] if pending else None
+        if not sessions:
+            return None
+        created, name = max(sessions)
+        directory = self._sessions_dir / name
+        if (name in self._attempted or time.time() - created > self._max_session_age
+                or done_marker(self.output_path(directory)).exists()):
+            return None
+        try:
+            services = json.loads((directory / "session.json").read_text(encoding="utf-8")).get("services")
+        except (OSError, ValueError, AttributeError):
+            return None  # half-written: next time
+        if services is not None and self.name not in services:
+            return None
+        return name
 
     def _start_session(self, session_id: str) -> Path:
-        """Resets the per-session state of the base class; returns the session's folder."""
+        """Resets the per-session state of the base class; returns the session's directory."""
         self._log.info("session %s started", session_id)
         self._current_dir = self._session_dir(session_id)
         self._reader = None
@@ -292,10 +311,11 @@ class WorkerService(ABC):
 
     def _give_up(self) -> bool:
         """Whether to give up on the current session: neither a new input nor a change in its
-        folder for abandon_timeout seconds. Sets session_abandoned if so.
+        directory for abandon_timeout seconds. Sets session_abandoned if so.
 
-        The folder is only looked at once that long has passed since the last activity seen.
+        The directory is only looked at once that long has passed since the last activity seen.
         """
+        assert self._current_dir is not None  # only asked in a session
         now = time.time()
         if now - self._last_activity < self._abandon_timeout:
             return False
@@ -308,10 +328,11 @@ class WorkerService(ABC):
         return True
 
     def _run_session(self, session_id: str) -> None:
-        """open_reader and setup, then poll/predict/save until drained, then close the reader and
-        cleanup. Logs failures instead of raising."""
+        """resume, open_reader and setup, then poll/predict/save until drained, then close the
+        reader and cleanup. Logs failures instead of raising."""
         session_dir = self._start_session(session_id)
         try:
+            self.resume(session_dir)
             self._reader = self.open_reader(session_dir)
             self.setup(session_dir)
             while True:
@@ -338,7 +359,7 @@ class WorkerService(ABC):
             except Exception:
                 self._log.exception("session %s failed to clean up", session_id)
         if self.session_interrupted:
-            self._log.info("session %s interrupted by shutdown; it is redone on the next run", session_id)
+            self._log.info("session %s interrupted by shutdown; the next run resumes it", session_id)
         self._log.info("session %s finished", session_id)
 
     # --- the heartbeat ------------------------------------------------------------------

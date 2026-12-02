@@ -1,4 +1,5 @@
 import threading
+from typing import Any
 
 
 class SingletonMeta(type):
@@ -15,10 +16,10 @@ class SingletonMeta(type):
     so model weights are not reloaded on repeated construction.
     """
 
-    _instances = {}
+    _instances: dict[type, Any] = {}
     _lock = threading.Lock()
 
-    def __call__(cls, *args, **kwargs):
+    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
         if getattr(cls, "_singleton_per_class", False):
             scope = cls
         else:  # the topmost class in the MRO built by this metaclass

@@ -22,6 +22,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))  # harness, for main
@@ -54,9 +55,9 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     replies = (args.out / "replies.jsonl").open("w")
     llm_call = model._llm_call
-    current = {}
+    current: dict[str, Any] = {}  # the segment being extracted
 
-    def recording_llm_call(messages):
+    def recording_llm_call(messages: list[dict]) -> str:
         reply = llm_call(messages)
         category = next(c for c, p in model._prompts.items() if p == messages[0]["content"])
         replies.write(json.dumps({"segment": current.get("segment"), "category": category, "reply": reply},
@@ -64,14 +65,14 @@ def main() -> None:
         replies.flush()
         return reply
 
-    model._llm_call = recording_llm_call
+    model._llm_call = recording_llm_call  # type: ignore[method-assign]
 
     segments = test.load_segments(test.SEGMENTS)
     if args.segments:
         first, last = args.segments
         segments = [s for s in segments if first <= s["segment_id"] <= last]
     model.start(categories=args.categories)
-    extractions = {c: [] for c in args.categories}
+    extractions: dict[str, list] = {c: [] for c in args.categories}
     started = time.monotonic()
     for s in segments:
         current["segment"] = s["segment_id"]

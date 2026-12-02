@@ -1,4 +1,4 @@
-"""Builds the one ePCR the page draws from a session's extractions/ folder.
+"""Builds the one ePCR the page draws from a session's extractions/ directory.
 
 The extraction service writes extractions/<category>.json, each a log of per-segment records
 [{"segment", "extractions": [...]}], with every quote a {"text", "time"} object, and
@@ -21,13 +21,13 @@ from typing import Any
 
 CATEGORIES = ("medications", "interventions", "vital_signs", "mechanism_of_injury",
               "demographics", "medical_history", "patient_condition")
-HISTORY_KINDS = {"family_history": "Family history", "patient_history": "Patient history",
+HISTORY_KINDS: dict[str | None, str] = {"family_history": "Family history", "patient_history": "Patient history",
                  "comorbidity": "Comorbidity"}
-CONDITION_KINDS = {"complaint": "Complaint", "mental_status": "Mental status", "finding": "Finding",
+CONDITION_KINDS: dict[str | None, str] = {"complaint": "Complaint", "mental_status": "Mental status", "finding": "Finding",
                    "suspected_injury": "Suspected injury"}
 
 
-def read_json(path: Path):
+def read_json(path: Path) -> Any:
     """The JSON in path; None if it is missing or not JSON (writes are atomic, so never half-written)."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -37,7 +37,8 @@ def read_json(path: Path):
 
 def _quotes(item: dict) -> tuple[list[str], list[float]]:
     """An item's quote texts, and their times, sorted."""
-    texts, times = [], []
+    texts: list[str] = []
+    times: list[float] = []
     for q in item.get("quotes") or []:
         text = q.get("text") if isinstance(q, dict) else q
         if isinstance(text, str) and text.strip():
@@ -62,11 +63,11 @@ def _items(records: Any) -> list[dict]:
             for it in r.get("extractions") or [] if isinstance(it, dict)]
 
 
-def _number(v) -> str:
+def _number(v: Any) -> str:
     return f"{v:g}" if isinstance(v, (int, float)) else str(v)
 
 
-def _with_unit(value, unit) -> str:
+def _with_unit(value: Any, unit: Any) -> str:
     if value is None:
         return ""
     unit = (unit or "").strip()
@@ -114,20 +115,20 @@ def _medications(administrations: Any, now: float | None) -> list[dict]:
     return sorted(meds, key=lambda m: m["start_time"] if m["start_time"] is not None else 1e12)
 
 
-def build(folder: Path) -> dict | None:
+def build(directory: Path) -> dict | None:
     """The session's ePCR, or None until the extraction service has taken in a segment
     (extractions/progress.json)."""
-    progress = read_json(folder / "progress.json")
+    progress = read_json(directory / "progress.json")
     if not isinstance(progress, dict):
         return None
     now = progress.get("end") if isinstance(progress.get("end"), (int, float)) else None
-    raw = {c: read_json(folder / f"{c}.json") for c in CATEGORIES}
+    raw = {c: read_json(directory / f"{c}.json") for c in CATEGORIES}
 
-    vitals = []
+    vitals: list[dict] = []
     for v in _items(raw["vital_signs"]):
         vitals.append({**v, "value": _vital_value(v)})
 
-    latest = {}  # demographics: the latest statement of each
+    latest: dict[Any, dict] = {}  # demographics: the latest statement of each
     for d in _items(raw["demographics"]):
         latest[d.get("entity")] = {**d, "value": d.get("value") if d.get("entity") == "sex"
                                    else _with_unit(d.get("value"), d.get("unit"))}
@@ -143,7 +144,7 @@ def build(folder: Path) -> dict | None:
     interventions = _items(raw["interventions"])
 
     return {
-        "medications": _medications(read_json(folder / "medication_administrations.json"), now),
+        "medications": _medications(read_json(directory / "medication_administrations.json"), now),
         "interventions": interventions,
         "vital_signs": vitals,
         "demographics": list(latest.values()),
@@ -153,13 +154,13 @@ def build(folder: Path) -> dict | None:
     }
 
 
-def fingerprint(folder: Path) -> tuple:
+def fingerprint(directory: Path) -> tuple:
     """Changes whenever a file build() reads changes, for the page's ETag."""
     files = [*(f"{c}.json" for c in CATEGORIES), "medication_administrations.json", "progress.json"]
-    out = []
+    out: list[tuple[str, int | None, int | None]] = []
     for name in files:
         try:
-            st = (folder / name).stat()
+            st = (directory / name).stat()
             out.append((name, st.st_mtime_ns, st.st_size))
         except OSError:
             out.append((name, None, None))

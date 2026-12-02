@@ -18,7 +18,7 @@ def main() -> None:
 
     stop_event = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop_event.set())
+        signal.signal(sig, lambda *_: stop_event.set()) # type: ignore
 
     # The model services' heartbeats, the sessions (for those services), and the HTTP API the
     # client uses to run them. Each starts after the ones before it and stops before them.

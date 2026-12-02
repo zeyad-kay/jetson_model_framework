@@ -2,23 +2,32 @@
 the routes, starting and stopping sessions, and the uploads as the client sees them.
 
 The audio "decoder" is `cat` and the video remux copies the chunk, saying it lasts 1 s; a chunk
-that is b"bad" can't be read. The real ones are tested in test_uploads.py.
+that is b"bad" can't be read. The real ones are tested in test_converters.py.
+
+Stopping a session replies once both recordings are finished and marked complete, so a test
+checks them right after the reply.
 """
 
 import http.client
 import json
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any, Optional
 
 import pytest
 
 from common.io import done_marker
-from server import sessions as server_sessions
 from server.api import Api
 from server.listener import Listener, Router
 from server.services import WorkerServiceManager
-from server.sessions import SessionManager
+from server.sessions import Session, SessionManager
+from server.converters import AudioDecoder, VideoRemuxer
+
+# What the server fixture gives a test: the sessions, and connect() to open a connection to the API.
+Server = tuple[SessionManager, Callable[[], http.client.HTTPConnection]]
 
 
-def fake_remux(chunk, offset, out):
+def fake_remux(chunk: Path, offset: float, out: Path) -> Optional[float]:
     data = chunk.read_bytes()
     if data == b"bad":
         return None
@@ -27,15 +36,19 @@ def fake_remux(chunk, offset, out):
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
-    """(sessions, connect): the API served on a free port; connect() opens a connection."""
-    monkeypatch.setattr(server_sessions, "decoder_cmd", lambda rate: ["cat"])
-    monkeypatch.setattr(server_sessions, "remux", fake_remux)
+def server(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
+    """(sessions, connect): the API served on a free port; connect() opens a connection.
+
+    The upload limits are max_audio_bytes=100 and max_video_bytes=200, unless a test changes
+    them with @pytest.mark.parametrize("server", [{...}], indirect=True)."""
+    limits = {"max_audio_bytes": 100, "max_video_bytes": 200, **getattr(request, "param", {})}
+    monkeypatch.setattr(AudioDecoder, "decoder_cmd", staticmethod(lambda rate: ["cat"]))
+    monkeypatch.setattr(VideoRemuxer, "remux", staticmethod(fake_remux))
     sessions = SessionManager(tmp_path, 16000, [])
     services = WorkerServiceManager([], status_timeout=15, monitor_interval=20, monitor=False)
-    listener = Listener("127.0.0.1", 0, Api(sessions, services, max_audio_bytes=100, max_video_bytes=200).routes)
+    listener = Listener("127.0.0.1", 0, Api(sessions, services, **limits).routes)
     listener.start()
-    connections = []
+    connections: list[http.client.HTTPConnection] = []
 
     def connect() -> http.client.HTTPConnection:
         connection = http.client.HTTPConnection("127.0.0.1", listener.port, timeout=5)
@@ -49,7 +62,8 @@ def server(tmp_path, monkeypatch):
     sessions.close()
 
 
-def request(connection, method, path, body=None, headers=None):
+def request(connection: http.client.HTTPConnection, method: str, path: str, body: Any = None,
+            headers: Optional[dict[str, str]] = None) -> tuple[int, Any]:
     if isinstance(body, dict):
         body = json.dumps(body).encode()
     connection.request(method, path, body=body, headers=headers or {})
@@ -57,7 +71,14 @@ def request(connection, method, path, body=None, headers=None):
     return response.status, json.loads(response.read())
 
 
-def start(connect) -> dict:
+def get(sessions: SessionManager, session_id: str) -> Session:
+    """The session session_id, which the test knows exists."""
+    session = sessions.get(session_id)
+    assert session is not None
+    return session
+
+
+def start(connect: Callable[[], http.client.HTTPConnection]) -> dict:
     status, body = request(connect(), "POST", "/sessions")
     assert status == 201, body
     return body
@@ -65,8 +86,8 @@ def start(connect) -> dict:
 
 # --- the routes ---------------------------------------------------------------------------------
 
-def test_each_url_goes_to_its_route_with_the_names_from_the_path():
-    router = Router(Api(None, None, 100, 100).routes)
+def test_each_url_goes_to_its_route_with_the_names_from_the_path() -> None:
+    router = Router(Api(None, None, 100, 100).routes)  # type: ignore[arg-type]  # only its routes
     for method, path, pattern, params in [
         ("POST", "/sessions", "/sessions", {}),
         ("POST", "/sessions/3f9a12c4/stop", "/sessions/{session_id}/stop", {"session_id": "3f9a12c4"}),
@@ -76,16 +97,18 @@ def test_each_url_goes_to_its_route_with_the_names_from_the_path():
         ("PUT", "/sessions/3f9a12c4/video/7", "/sessions/{session_id}/video/{chunk}",
          {"session_id": "3f9a12c4", "chunk": "7"}),
     ]:
-        route, found = router.match(method, path)
+        match = router.match(method, path)
+        assert match is not None
+        route, found = match
         assert (route.method, route.pattern, found) == (method, pattern, params)
     assert router.match("GET", "/sessions/3f9a12c4/video/7") is None
     assert router.match("PUT", "/sessions/3f9a12c4/audio/extra") is None
 
 
-def test_a_request_no_route_takes(server):
+def test_a_request_no_route_takes(server: Server) -> None:
     _, connect = server
     status, body = request(connect(), "GET", "/elsewhere")
-    assert status == 404 and "POST /sessions" in body["routes"] and "PUT /sessions/{session_id}/video/{chunk}" in body["routes"]
+    assert (status, body) == (404, {"error": "not found"})  # nothing about the routes there are
     status, body = request(connect(), "GET", "/sessions")
     assert status == 405 and "POST" in body["error"]
     assert request(connect(), "GET", "/sessions/s1/video/3")[0] == 405
@@ -94,7 +117,7 @@ def test_a_request_no_route_takes(server):
 
 # --- sessions -----------------------------------------------------------------------------------
 
-def test_starting_a_session_says_where_to_upload(server):
+def test_starting_a_session_says_where_to_upload(server: Server) -> None:
     sessions, connect = server
     body = start(connect)
     session_id = body["session_id"]
@@ -108,32 +131,32 @@ def test_starting_a_session_says_where_to_upload(server):
     assert body["audio_upload_url"] == f"http://192.168.4.1:8000/sessions/{body['session_id']}/audio"
 
 
-def test_stopping_a_session_ends_it_with_what_was_uploaded(server):
+def test_stopping_a_session_ends_it_with_what_was_uploaded(server: Server) -> None:
     sessions, connect = server
     session_id = start(connect)["session_id"]
-    session = sessions.get(session_id)
+    session = get(sessions, session_id)
     c = connect()
     request(c, "PUT", f"/sessions/{session_id}/audio?offset=0", b"abcd")
     request(c, "PUT", f"/sessions/{session_id}/video/0", b"zero")
     status, body = request(c, "POST", f"/sessions/{session_id}/stop")
     assert (status, body) == (200, {"session_id": session_id, "audio_received": 4, "video_received": 1})
-    assert session.join(5)
     assert done_marker(session.audio_pcm).exists() and done_marker(session.video_ts).exists()
     assert session.audio_pcm.read_bytes() == b"abcd" and session.video_ts.read_bytes() == b"zero"
     status, body = request(c, "POST", f"/sessions/{session_id}/stop")
     assert status == 409 and "isn't active" in body["error"]
 
 
-def test_starting_a_session_ends_the_one_active(server):
+def test_starting_a_session_ends_the_one_active(server: Server) -> None:
     sessions, connect = server
     first = start(connect)["session_id"]
     second = start(connect)["session_id"]
-    assert sessions.get(first).join(5)
+    ended = get(sessions, first)
+    assert done_marker(ended.audio_pcm).exists() and done_marker(ended.video_ts).exists()
     status, body = request(connect(), "POST", f"/sessions/{first}/stop")
     assert status == 409 and body["error"] == f"session {first} isn't active; {second} is"
 
 
-def test_stopping_an_unknown_session_is_refused(server):
+def test_stopping_an_unknown_session_is_refused(server: Server) -> None:
     _, connect = server
     status, reply = request(connect(), "POST", "/sessions/nosuchid/stop")
     assert status == 404 and reply["error"] == "no such session"
@@ -141,37 +164,40 @@ def test_stopping_an_unknown_session_is_refused(server):
 
 # --- uploads ------------------------------------------------------------------------------------
 
-def test_audio_uploads_over_one_connection_and_their_replies(server):
+def test_audio_uploads_over_one_connection_and_their_replies(server: Server) -> None:
     sessions, connect = server
     session_id = start(connect)["session_id"]
     url, c = f"/sessions/{session_id}/audio", connect()
     assert request(c, "GET", url) == (200, {"received": 0})
     assert request(c, "PUT", f"{url}?offset=0", b"abcd") == (200, {"received": 4})
-    assert request(c, "PUT", f"{url}?offset=0", b"abcd") == (200, {"received": 4})  # a retry
-    status, body = request(c, "PUT", f"{url}?offset=9", b"xy")
-    assert status == 409 and body["received"] == 4
+    for offset in (0, 2, 9):  # a retry (its reply lost), an overlap, a gap
+        status, body = request(c, "PUT", f"{url}?offset={offset}", b"abcd")
+        assert status == 409 and body["received"] == 4, offset
     assert request(c, "PUT", f"{url}?offset=4", b"ef") == (200, {"received": 6})
     assert request(c, "GET", url) == (200, {"received": 6})
-    assert sessions.get(session_id).audio_aac.read_bytes() == b"abcdef"
+    assert get(sessions, session_id).audio_aac.read_bytes() == b"abcdef"
 
 
-def test_video_chunks_over_one_connection_and_their_replies(server):
+def test_video_chunks_over_one_connection_and_their_replies(server: Server) -> None:
     sessions, connect = server
     session_id = start(connect)["session_id"]
     url, c = f"/sessions/{session_id}/video", connect()
     assert request(c, "GET", url) == (200, {"received": 0})
     assert request(c, "PUT", f"{url}/0", b"zero") == (200, {"received": 1})
-    assert request(connect(), "PUT", f"{url}/0", b"zero") == (200, {"received": 1})  # a retry
-    status, body = request(connect(), "PUT", f"{url}/5", b"five")
-    assert status == 409 and body["received"] == 1
-    status, body = request(c, "PUT", f"{url}/1", b"bad")
-    assert status == 422 and body["received"] == 2  # skipped: go on with chunk 2
+    for number in (0, 5):  # a retry, a gap
+        status, body = request(connect(), "PUT", f"{url}/{number}", b"zero")
+        assert status == 409 and body["received"] == 1, number
+    assert request(c, "PUT", f"{url}/1", b"bad") == (200, {"received": 2})  # stored; skipped when remuxed
     assert request(c, "PUT", f"{url}/2", b"two") == (200, {"received": 3})
     assert request(c, "GET", url) == (200, {"received": 3})
-    assert sessions.get(session_id).video_ts.read_bytes() == b"zerotwo"
+    session = get(sessions, session_id)
+    assert request(c, "POST", f"/sessions/{session_id}/stop")[0] == 200
+    assert session.video_ts.read_bytes() == b"zerotwo"
+    assert (session.video_dir / "rejected" / "000001.mp4").read_bytes() == b"bad"
+    assert not list(session.audio_dir.glob(".incoming-*")) and not list(session.video_dir.glob(".incoming-*"))
 
 
-def test_bad_uploads_are_refused(server):
+def test_bad_uploads_are_refused(server: Server) -> None:
     sessions, connect = server
     session_id = start(connect)["session_id"]
     audio, video = f"/sessions/{session_id}/audio", f"/sessions/{session_id}/video"
@@ -191,16 +217,33 @@ def test_bad_uploads_are_refused(server):
     status, body = request(connect(), "PUT", "/sessions/nope/audio?offset=0", b"ab")
     assert status == 404 and body["error"] == "no such session"
     assert request(connect(), "PUT", f"{audio}?offset=0", b"ab", {"Content-Length": "x"})[0] == 400
-    assert sessions.get(session_id).audio.received == 0
+    assert get(sessions, session_id).audio.received() == 0
 
 
-def test_an_upload_to_a_finished_session_is_gone(server):
+@pytest.mark.parametrize("server", [{"max_audio_bytes": 3 * 1024 * 1024 // 2}], indirect=True)
+def test_a_large_upload_refused_before_its_body_is_read_still_gets_its_reply(server: Server) -> None:
+    """A refusal sent before the body is read (409: not the next piece; 413: too large) must
+    reach the client, which reads it only once it has sent all of its body. The server reads
+    and drops the rest of the body before it closes the connection: closed with the body
+    unread, the connection would be reset, and the reply could be lost with it."""
+    sessions, connect = server
+    session_id = start(connect)["session_id"]
+    url = f"/sessions/{session_id}/audio"
+    assert request(connect(), "PUT", f"{url}?offset=0", b"ab") == (200, {"received": 2})
+    for _ in range(5):
+        status, body = request(connect(), "PUT", f"{url}?offset=0", b"\xff" * (1024 * 1024))  # a retry
+        assert (status, body.get("received")) == (409, 2)
+        status, body = request(connect(), "PUT", f"{url}?offset=2", b"\xff" * (2 * 1024 * 1024))
+        assert (status, body.get("max_bytes")) == (413, 3 * 1024 * 1024 // 2)
+    assert get(sessions, session_id).audio.received() == 2  # none of it stored
+
+
+def test_an_upload_to_a_finished_session_is_gone(server: Server) -> None:
     sessions, connect = server
     session_id = start(connect)["session_id"]
     c = connect()
     request(c, "PUT", f"/sessions/{session_id}/audio?offset=0", b"ab")
     request(c, "POST", f"/sessions/{session_id}/stop")
-    assert sessions.get(session_id).join(5)
     status, body = request(c, "PUT", f"/sessions/{session_id}/audio?offset=2", b"cd")
     assert status == 410 and body["received"] == 2
     status, body = request(connect(), "PUT", f"/sessions/{session_id}/video/0", b"zero")

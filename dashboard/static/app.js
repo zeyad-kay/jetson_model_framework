@@ -1,5 +1,5 @@
 // Trauma timeline monitor: polls the dashboard server for a session's ePCR (built from its
-// extractions/ folder by dashboard/epcr.py) and draws it. Times in the ePCR are seconds
+// extractions/ directory by dashboard/epcr.py) and draws it. Times in the ePCR are seconds
 // from the start of the recording, so the timeline shows elapsed time.
 "use strict";
 

@@ -2,7 +2,7 @@
 extraction/main.py).
 
 An integration client tests one model service on its own, without the server:
-it creates a session folder the way the server does, with a session.json naming only
+it creates a session directory the way the server does, with a session.json naming only
 the service under test (which finds the session on disk; the other services leave it
 alone), writes the service's input into the session as it would arrive live (with
 ffmpeg for audio and video, as the server's recorder would; segment by segment for the
@@ -10,12 +10,12 @@ extraction service, as the ASR would), marks the input complete (<input>.done, a
 server and the ASR do; "failed" if it could not be written), then waits for the service
 to finish the session and checks its output.
 
-Each service has its own folder: main.py (the client), inputs/ (what the client feeds
+Each service has its own directory: main.py (the client), inputs/ (what the client feeds
 the service) and ground_truth/ (what the output is compared against).
 
 Output goes to a log file, not the console (testlog.py). Only the standard library is used. The clients need the same view of the
-shared volumes as the services (the sessions folder and the logs), and root to write
-into the root-owned sessions folder, so on the Jetson they run in the test container
+shared volumes as the services (the sessions directory and the logs), and root to write
+into the root-owned sessions directory, so on the Jetson they run in the test container
 (tests/Dockerfile, see docker-compose.yml).
 """
 
@@ -28,15 +28,16 @@ import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import testlog
 from testlog import fail, log
 
-# The subfolders every session has (server/sessions.py).
+# The subdirectories every session has (server/sessions.py).
 SUBDIRS = ("audio", "transcript", "video", "extractions")
 
 
-# Writes the service's input into a session folder; returns (ok, description of what it did).
+# Writes the service's input into a session directory; returns (ok, description of what it did).
 Feed = Callable[[Path], tuple[bool, str]]
 
 
@@ -44,7 +45,7 @@ def add_common_args(parser: argparse.ArgumentParser, service: str, log_name: str
                     timeout: float = 300.0, ffmpeg: bool = True) -> None:
     """Options every integration client takes. Defaults are the container paths of .env.example."""
     parser.add_argument("--sessions-dir", type=Path, default=Path("/sessions"),
-                        help="the shared sessions folder (default: /sessions)")
+                        help="the shared sessions directory (default: /sessions)")
     parser.add_argument("--log-file", type=Path, default=Path(f"/logs/{log_name}.log"),
                         help=f"the service's log, watched for the end of the session (default: /logs/{log_name}.log)")
     parser.add_argument("--timeout", type=float, default=timeout,
@@ -70,7 +71,7 @@ def require_file(path: Path) -> Path:
 
 
 def create_session(sessions_dir: Path, service: str) -> tuple[str, Path]:
-    """Makes a new session folder with the server's layout, for `service` alone; returns (session_id, path).
+    """Makes a new session directory with the server's layout, for `service` alone; returns (session_id, path).
 
     Ids are prefixed with "it-" so test sessions are easy to tell apart.
     """
@@ -126,7 +127,7 @@ def ffmpeg_feed(cmd: list[str], input_name: str) -> tuple[Feed, str]:
     return feed, f"{shlex.join(cmd)} > <session>/{input_name} && touch <session>/{input_name}.done"
 
 
-def write_json_atomic(path: Path, obj) -> None:
+def write_json_atomic(path: Path, obj: Any) -> None:
     """Writes obj as JSON via a temp file and a rename, so readers never see a partial write."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -180,7 +181,7 @@ def wait_for_session_end(log_file: Path, session_id: str, timeout: float) -> boo
 class Checks:
     """Collects pass/fail results and logs them as they come."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.failed = 0
 
     def check(self, ok: bool, message: str) -> bool:

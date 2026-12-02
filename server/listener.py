@@ -6,36 +6,43 @@
 
 Each request goes to the route whose method and pattern match it: handler(request, **the names
 the pattern took from the path) returns (status, dict), sent back as JSON. A handler refuses a
-request by raising HttpError. A request no route takes gets 404 with the routes there are, or 405
-if its path is another method's. There are helpers for the usual checks: Request.limit() and
-whole_number().
+request by raising HttpError. A request no route takes gets 404, or 405 if its path is another
+method's. There are helpers for the usual checks: Request.limit() and whole_number().
 
 It knows nothing of the server's URLs or what they do; that is api.py.
 """
 
+import io
 import json
 import re
+import socket
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, Optional, Union
+from types import TracebackType
+from typing import Any, Optional, Union
 from urllib.parse import parse_qsl, urlsplit
 
 from common.log import get_logger
 
 log = get_logger(__name__)
 
-Reply = tuple[int, dict]
+Reply = tuple[int, dict[str, Any]]
+
+# After a reply sent before the request's body was read (a 409, a 413, ...): how long the rest of
+# the body is read and dropped before the connection is closed (see _Handler._drain).
+DRAIN_SECONDS = 10.0
 
 
 class HttpError(Exception):
     """Raised by a handler to reply `status` with {"error": message, **extra}."""
 
-    def __init__(self, status: int, message: str, **extra):
+    def __init__(self, status: int, message: str, **extra: Any) -> None:
         super().__init__(message)
         self.status = status
         self.extra = extra
@@ -48,12 +55,11 @@ class BodyCutOff(Exception):
 class Body:
     """A request's body, `length` bytes, read from the connection as it is asked for.
 
-    Raises BodyCutOff if the connection ends first. What the handler doesn't read stays unread;
-    the listener then closes the connection after the reply, since it would be taken for the
-    next request.
+    Raises BodyCutOff if the connection ends first. What the handler doesn't read is read and
+    dropped after the reply, and the connection is then closed (see _Handler._drain).
     """
 
-    def __init__(self, stream: BinaryIO, length: int):
+    def __init__(self, stream: io.BufferedIOBase, length: int) -> None:
         self._stream = stream
         self.length = length
         self.remaining = length
@@ -96,10 +102,12 @@ def whole_number(text: Optional[str], name: str) -> int:
     """`text` (from the path or the query) as a whole number, at least 0; raises HttpError (400)
     otherwise."""
     try:
+        if text is None:
+            raise ValueError
         number = int(text)
         if number < 0:
             raise ValueError
-    except (TypeError, ValueError):
+    except ValueError:
         raise HttpError(HTTPStatus.BAD_REQUEST, f"{name} must be a whole number, at least 0") from None
     return number
 
@@ -108,7 +116,7 @@ class Route:
     """method + pattern -> handler. Each {name} in the pattern matches one path segment, and is
     passed to handler(request, name=...)."""
 
-    def __init__(self, method: str, pattern: str, description: str, handler: Callable[..., Reply]):
+    def __init__(self, method: str, pattern: str, description: str, handler: Callable[..., Reply]) -> None:
         self.method = method
         self.pattern = pattern
         self.description = description
@@ -124,7 +132,7 @@ class Route:
 class Router:
     """Dispatches requests to their routes."""
 
-    def __init__(self, routes: list[Route]):
+    def __init__(self, routes: list[Route]) -> None:
         self.routes = routes
 
     def match(self, method: str, path: str) -> Optional[tuple[Route, dict[str, str]]]:
@@ -143,10 +151,7 @@ class Router:
             allowed = [route.method for route in self.routes if route.match(request.path) is not None]
             if allowed:
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": f"{request.method} not allowed; use {', '.join(allowed)}"}
-            return HTTPStatus.NOT_FOUND, {
-                "error": "not found",
-                "routes": {f"{route.method} {route.pattern}": route.description for route in self.routes},
-            }
+            return HTTPStatus.NOT_FOUND, {"error": "not found"}
         route, params = match
         try:
             return route.handler(request, **params)
@@ -160,6 +165,7 @@ def url_host(host: str) -> str:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    server: "_Server"
     protocol_version = "HTTP/1.1"  # keep-alive: a client can send every request on one connection
     timeout = 30  # seconds a client may stall mid-request before its connection is dropped
     server_version = "jetson-server"
@@ -174,11 +180,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle()
 
     def _handle(self) -> None:
-        length = self.headers.get("Content-Length")
-        if length is None and (self.command == "PUT" or "Transfer-Encoding" in self.headers):
+        header = self.headers.get("Content-Length")
+        if header is None and (self.command == "PUT" or "Transfer-Encoding" in self.headers):
             return self._reply(HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length is required"})
         try:
-            length = int(length or 0)
+            length = int(header or 0)
             if length < 0:
                 raise ValueError
         except ValueError:
@@ -200,8 +206,10 @@ class _Handler(BaseHTTPRequestHandler):
         if body.remaining:
             self.close_connection = True
         self._reply(status, reply)
+        if body.remaining:
+            self._drain(body)
 
-    def _reply(self, status: int, body: dict) -> None:
+    def _reply(self, status: int, body: dict[str, Any]) -> None:
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -211,15 +219,42 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, format: str, *args) -> None:
+    def _drain(self, body: Body) -> None:
+        """After a reply sent before the body was read: reads and drops the rest of the body, for
+        up to DRAIN_SECONDS, before the connection is closed.
+
+        Closing a connection with data from the client still unread makes the system reset it, and
+        a client that is still sending (it reads the reply only once its body is sent) may then
+        lose the reply. So our side is shut down first, which ends the reply for the client, and
+        the rest of the body is read until it is all in, the client hangs up, or the time is up."""
+        deadline = time.monotonic() + DRAIN_SECONDS
+        remaining = body.remaining
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            while remaining:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    log.info("client %s: gave up reading the rest of a body (%d bytes)",
+                             self.client_address[0], remaining)
+                    return
+                self.connection.settimeout(left)
+                data = self.rfile.read1(min(1024 * 1024, remaining))
+                if not data:
+                    return  # the client hung up
+                remaining -= len(data)
+        except OSError:
+            pass  # the client hung up or stalled: nothing more to do
+
+    def log_message(self, format: str, *args: Any) -> None:
         log.debug("client %s: %s", self.client_address[0], format % args)
 
 
 class _Server(ThreadingHTTPServer):
+    router: Router  # set by Listener.start
     daemon_threads = True
     allow_reuse_address = True
 
-    def handle_error(self, request, client_address) -> None:
+    def handle_error(self, request: Any, client_address: Any) -> None:
         # A client that hangs up or stalls isn't an error of ours: no traceback.
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionError, TimeoutError)):
@@ -235,7 +270,7 @@ class Listener:
     encryption: only expose the port to a trusted network.
     """
 
-    def __init__(self, host: str, port: int, routes: list[Route]):
+    def __init__(self, host: str, port: int, routes: list[Route]) -> None:
         self.host = host
         self.port = port
         self.router = Router(routes)
@@ -255,12 +290,14 @@ class Listener:
             return
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join()
+        if self._thread is not None:
+            self._thread.join()
         self._server = None
 
     def __enter__(self) -> "Listener":
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
+                 tb: Optional[TracebackType]) -> None:
         self.close()

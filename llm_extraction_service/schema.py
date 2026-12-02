@@ -31,9 +31,14 @@ invalid.
 
 import re
 from dataclasses import MISSING, dataclass, fields
-from typing import Any, Callable, ClassVar, Optional, Union, get_args, get_type_hints
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Literal, Optional, TypeVar, Union, get_args,
+                    get_type_hints, overload)
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 Number = Union[int, float]
+_T = TypeVar("_T", bound="DataclassInstance")
 
 
 class ValidationError(ValueError):
@@ -55,6 +60,10 @@ TimeOf = Callable[[str], Optional[float]]
 _NUMBER = re.compile(r"\s*([-+]?\d+(?:\.\d+)?)\s*((?:[^\W\d_]|[%°µ]).*?)?\s*")
 
 
+@overload
+def _text(d: dict, key: str, required: Literal[True] = True) -> str: ...
+@overload
+def _text(d: dict, key: str, required: bool) -> Optional[str]: ...
 def _text(d: dict, key: str, required: bool = True) -> Optional[str]:
     v = d.get(key)
     if v is None or (isinstance(v, str) and not v.strip()):
@@ -89,7 +98,7 @@ def _quotes(d: dict, time_of: Optional[TimeOf]) -> list["Quote"]:
     v = d.get("quotes")
     if not isinstance(v, list):
         raise ValidationError(f"'quotes' must be a list, got {v!r}")
-    quotes = []
+    quotes: list[Quote] = []
     for q in v:
         try:
             quotes.append(Quote.from_dict(q, time_of))
@@ -109,7 +118,7 @@ def _entity_name(d: dict) -> str:
     return re.sub(r"[\s-]+", "_", _text(d, "entity").lower())
 
 
-def _from_dict(cls, d: Any, time_of: Optional[TimeOf] = None):
+def _from_dict(cls: type[_T], d: Any, time_of: Optional[TimeOf] = None) -> _T:
     """Builds dataclass cls from the model's JSON, reading each field by its type: quotes,
     numbers and text. A vital sign's or demographic's entity is its class (ENTITY), not a
     field; keys cls doesn't have are ignored. Quotes are timed with time_of (see Quote).
@@ -125,7 +134,7 @@ def _from_dict(cls, d: Any, time_of: Optional[TimeOf] = None):
     names = {f.name for f in fields(cls)}
     unit_fields = {n for n in names if n == "unit" or n.endswith("_unit")}
     units = {n: _text(d, n, False) for n in unit_fields}  # set below, from the JSON or the numbers
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     for f in fields(cls):
         required = f.default is MISSING and f.default_factory is MISSING
         types = set(get_args(hints[f.name])) - {type(None)} or {hints[f.name]}
@@ -134,15 +143,17 @@ def _from_dict(cls, d: Any, time_of: Optional[TimeOf] = None):
             continue
         if f.name in unit_fields:
             continue
+        v: Union[Number, str, None]
         if types <= {int, float}:
             v, stated = _number(d, f.name, required)
             if stated is not None:
                 target = f"{f.name}_unit" if f"{f.name}_unit" in names else "unit" if "unit" in names else None
                 if target is None:
                     raise ValidationError(f"{f.name!r} must be a number, got {d[f.name]!r}")
-                if units[target] is not None and stated.lower() != units[target].lower():
-                    raise ValidationError(f"{f.name!r} is in {stated!r}, but {target} is {units[target]!r}")
-                units[target] = units[target] or stated
+                given = units[target]
+                if given is not None and stated.lower() != given.lower():
+                    raise ValidationError(f"{f.name!r} is in {stated!r}, but {target} is {given!r}")
+                units[target] = given or stated
         else:
             v = _text(d, f.name, required)
         if v is not None:
@@ -153,10 +164,10 @@ def _from_dict(cls, d: Any, time_of: Optional[TimeOf] = None):
 
 # --- writing the templates' JSON ----------------------------------------------------
 
-def _to_dict(obj) -> dict:
+def _to_dict(obj: Any) -> dict:
     """A dataclass as in the templates: its entity, then its fields in order; fields that are
     None are left out."""
-    out = {"entity": obj.ENTITY} if hasattr(obj, "ENTITY") else {}
+    out: dict[str, Any] = {"entity": obj.ENTITY} if hasattr(obj, "ENTITY") else {}
     for f in fields(obj):
         v = getattr(obj, f.name)
         if f.name == "quotes":
@@ -168,12 +179,13 @@ def _to_dict(obj) -> dict:
 
 # --- checks, for __post_init__ ---------------------------------------------------------
 
-def _check_quotes(obj) -> None:
+def _check_quotes(obj: Any) -> None:
     if not obj.quotes:
         raise ValidationError("'quotes' is empty")
 
 
-def _check_range(obj, name: str, low: Number = None, high: Number = None, whole: bool = False) -> None:
+def _check_range(obj: Any, name: str, low: Optional[Number] = None, high: Optional[Number] = None,
+                 whole: bool = False) -> None:
     """Field name, when set, lies in [low, high] (and is a whole number if whole; it is then
     stored as an int)."""
     v = getattr(obj, name)
@@ -188,7 +200,7 @@ def _check_range(obj, name: str, low: Number = None, high: Number = None, whole:
         raise ValidationError(f"{getattr(obj, 'ENTITY', name)} {name} must be {bounds}, got {v!r}")
 
 
-def _default_name(obj) -> None:
+def _default_name(obj: Any) -> None:
     obj.standard_name = obj.standard_name or obj.STANDARD_NAME
 
 
@@ -201,7 +213,7 @@ class Quote:
     text: str
     time: float
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self.text.strip():
             raise ValidationError("quote text is missing")
         if isinstance(self.time, bool) or not isinstance(self.time, (int, float)):
@@ -240,7 +252,7 @@ class BloodPressure:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "diastolic", 1)
@@ -265,7 +277,7 @@ class MeanArterialPressure:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 1)
@@ -288,7 +300,7 @@ class HeartRate:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0)
@@ -311,7 +323,7 @@ class Saturation:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0, 100)
@@ -334,7 +346,7 @@ class RespiratoryRate:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0)
@@ -357,7 +369,7 @@ class EndTidalCO2:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0)
@@ -380,7 +392,7 @@ class PeakPressure:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0)
@@ -403,7 +415,7 @@ class Temperature:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 1)
@@ -431,16 +443,16 @@ class GCS:
     motor: Optional[int] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 3, 15, whole=True)
         _check_range(self, "eye", 1, 4, whole=True)
         _check_range(self, "verbal", 1, 5, whole=True)
         _check_range(self, "motor", 1, 6, whole=True)
-        parts = (self.eye, self.verbal, self.motor)
-        if None not in parts and sum(parts) != self.value:
-            raise ValidationError(f"GCS parts add up to {sum(parts)}, not {self.value}")
+        eye, verbal, motor = self.eye, self.verbal, self.motor
+        if eye is not None and verbal is not None and motor is not None and eye + verbal + motor != self.value:
+            raise ValidationError(f"GCS parts add up to {eye + verbal + motor}, not {self.value}")
 
     @classmethod
     def from_dict(cls, d: Any, time_of: Optional[TimeOf] = None) -> "GCS":
@@ -460,7 +472,7 @@ class Glucose:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0)
@@ -490,7 +502,7 @@ class Age:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0, 130)
@@ -514,7 +526,7 @@ class Sex:
     value: str  # "male" or "female"
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         sex = self.SEXES.get(str(self.value).strip().lower())
@@ -540,7 +552,7 @@ class Weight:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0.1)
@@ -563,7 +575,7 @@ class Height:
     unit: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _default_name(self)
         _check_quotes(self)
         _check_range(self, "value", 0.1)
@@ -632,7 +644,7 @@ class MedicalHistory:
     standard_name: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.entity = re.sub(r"[\s-]+", "_", self.entity.strip().lower())
         if self.entity not in self.ENTITIES:
             raise ValidationError(f"entity {self.entity!r} is not one of {', '.join(self.ENTITIES)}")
@@ -661,7 +673,7 @@ class PatientCondition:
     body_site: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.entity = re.sub(r"[\s-]+", "_", self.entity.strip().lower())
         if self.entity not in self.ENTITIES:
             raise ValidationError(f"entity {self.entity!r} is not one of {', '.join(self.ENTITIES)}")
@@ -683,7 +695,7 @@ class MechanismOfInjury:
     entity: str
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.entity.strip():
             raise ValidationError("'entity' is missing")
         _check_quotes(self)
@@ -723,7 +735,7 @@ class Intervention:
     details: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.entity.strip():
             raise ValidationError("'entity' is missing")
         # The model often writes the name as an identifier, usually its category's
@@ -758,7 +770,7 @@ ROUTES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _check_route(obj) -> None:
+def _check_route(obj: Any) -> None:
     """obj.route, when set, as one of ROUTES ("IV push" is intravenous)."""
     if obj.route is None:
         return
@@ -792,7 +804,7 @@ class Medication:
     route: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.action = self.action.strip().lower()
         if self.action not in self.ACTIONS:
             raise ValidationError(f"action {self.action!r} is not one of {', '.join(self.ACTIONS)}")
@@ -834,7 +846,7 @@ class MedicationUpdate:
     route: Optional[str] = None
     quotes: list[Quote]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.action = self.action.strip().lower()
         if self.action not in self.ACTIONS:
             raise ValidationError(f"action {self.action!r} is not one of {', '.join(self.ACTIONS)}")
@@ -858,7 +870,7 @@ class MedicationUpdate:
         return _to_dict(self)
 
 
-def _parse_medication(d: Any, time_of: Optional[TimeOf]):
+def _parse_medication(d: Any, time_of: Optional[TimeOf]) -> Union["Medication", "MedicationUpdate"]:
     """A medication action as a new administration or an update, by its action."""
     action = str(_dict(d).get("action") or "").strip().lower()
     if action in Medication.ACTIONS:
@@ -879,7 +891,7 @@ def merge_medications(records: list[dict]) -> list[dict]:
 
     Fields never stated are None. An update to an id that doesn't exist is skipped.
     """
-    admins = {}
+    admins: dict[Any, dict[str, Any]] = {}
     for record in records:
         for it in record.get("extractions") or []:
             action = it.get("action")
@@ -887,6 +899,7 @@ def merge_medications(records: list[dict]) -> list[dict]:
             time = min((q["time"] for q in quotes if isinstance(q, dict) and q.get("time") is not None), default=None)
             stated = {f: it[f] for f in MedicationUpdate.DETAILS if it.get(f) is not None}
             event = {"segment": record.get("segment"), "action": action, "time": time, **stated}
+            admin: Optional[dict[str, Any]]
             if action in Medication.ACTIONS:
                 admin = {"id": it.get("id"), "type": Medication.ACTIONS[action],
                          "entity": it.get("entity"), "standard_name": it.get("standard_name"),
@@ -919,7 +932,7 @@ ENTITIES: dict[str, tuple[str, ...]] = {
 CATEGORIES = (*ENTITIES, "mechanism_of_injury", "interventions", "medications")
 
 
-def _parse_item(classes: dict[str, type], d: Any, time_of: Optional[TimeOf] = None):
+def _parse_item(classes: dict[str, Any], d: Any, time_of: Optional[TimeOf] = None) -> Any:
     """The item d as the class its entity names, from classes."""
     name = _entity_name(_dict(d))
     if name not in classes:
