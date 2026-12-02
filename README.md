@@ -98,13 +98,26 @@ uses its default from the service's `config.py`. Restart the affected services a
 | `VIDEO_JPEG_QUALITY` | `90` | JPEG quality of the saved frames, 1–95 |
 | `VIDEO_POLL_INTERVAL` | `0.05` | seconds between checks for new frames |
 
-**Dashboard** (`DASHBOARD_`)
+**Sync agent** (`SYNC_`, on the Jetson)
 
 | Setting | `.env.example` | Meaning |
 |---|---|---|
-| `DASHBOARD_HOST` | `0.0.0.0` | address the dashboard's web page is served on |
+| `SYNC_DASHBOARD_URL` | `http://127.0.0.1:8080` | the dashboard the sessions are pushed to (`127.0.0.1` while it runs on the Jetson too) |
+| `SYNC_INTERVAL` | `2` | seconds between passes over the sessions: a live session's changes reach the dashboard within about this long |
+| `SYNC_HEARTBEAT_INTERVAL` | `10` | seconds between heartbeats |
+| `SYNC_LIVE_WINDOW` | `120` | a session still recording or processing shows as stalled once none of its files has changed for this many seconds |
+| `SYNC_MAX_AGE` | `86400` | only sessions at most this many seconds old (by `session.json`) are pushed; `0` pushes every one, recordings and all |
+| `SYNC_CHUNK_SIZE` | `1048576` | bytes per request when uploading a recording |
+| `SYNC_TIMEOUT` | `30` | seconds to wait for the dashboard to connect, or for each read of its reply |
+
+**Dashboard** (`DASHBOARD_`, in the cloud; on the Jetson for the demo)
+
+| Setting | `.env.example` | Meaning |
+|---|---|---|
+| `DASHBOARD_HOST` | `0.0.0.0` | address the dashboard is served on: the page, and the sync agent's uploads |
 | `DASHBOARD_PORT` | `8080` | its port |
-| `DASHBOARD_LIVE_WINDOW` | `120` | a session still recording or processing shows as stalled once none of its files has changed for this many seconds |
+| `DASHBOARD_DATA_DIR` | `/data` | where it keeps the pushed sessions (compose mounts `./dashboard_data` there) |
+| `DASHBOARD_OFFLINE_AFTER` | `30` | a live session shows as offline once the device hasn't been heard from for this many seconds |
 
 ### 2. Build and start
 
@@ -112,7 +125,7 @@ uses its default from the service's `config.py`. Restart the affected services a
 docker compose build          # first build downloads the NVIDIA base images; takes a while
 docker compose build e2e_test # the test image (profile "test", so built by name)
 docker compose up -d          # starts the six services, not the test clients
-docker compose ps             # server, the four model services and the dashboard: all "Up"
+docker compose ps             # server, the three model services, the sync agent and the dashboard: all "Up"
 docker compose logs -f        # wait for "waiting for a session" from each model service
 ```
 
@@ -289,7 +302,8 @@ Each marker's status is about its own file: a service whose input ended `aborted
 | `extractions/extractions.done` | `llm_extraction_service`, after its last segment | |
 | `video/wounds.done` | `video_service`, after its last frame | |
 
-The dashboard reads every marker to show a session's state (see [Dashboard](#dashboard)).
+The sync agent reads every marker to work out a session's state, which it pushes to the
+dashboard (see [Dashboard](#dashboard)).
 
 Each service also uses its own marker to tell whether it still has work in the newest
 session (see below).
@@ -302,7 +316,8 @@ session (see below).
 | `asr_service` | `audio/audio.pcm` | `transcript/segments.json` (`[{"segment_id", "start", "end", "text": [{"word", "start", "end", "speaker"}]}, ...]`; `speaker` numbers the session's speakers from 0 in order of arrival, `null` if no one was heard yet, and is there only with `ASR_DIARIZE`) | `nvidia/nemotron-3.5-asr-streaming-0.6b`, with `nvidia/Nemotron-3-Diarization` |
 | `llm_extraction_service` | `transcript/segments.json` | the ePCR as a log of per-segment records: `extractions/<category>.json` (one file per category: `medications`, `interventions`, `vital_signs`, `mechanism_of_injury`, `demographics`, `medical_history`, `patient_condition` (complaints, mental status, abnormal findings and suspected injuries, each with its clinical name and body site when stated); `[{"segment", "extractions": [...]}, ...]`, a record for each segment that stated something new for the category; each validated against `llm_extraction_service/schema.py`, with each quote a `{"text", "time"}` object; medications are actions on administrations, a bolus given or an infusion started, each with an id, then updated by id: details stated later, a new rate, stopped), `medication_administrations.json` (each administration's current state, merged from those actions) and `progress.json` (the last segment taken in), then `extractions.done` when the session's last segment is in | `Qwen/Qwen3-4B-Instruct-2507` |
 | `video_service` | `video/video.ts` | `video/wounds/*.jpg` and `*.box`, and `video/progress.json` (how far it got) | `facebook/sam3` |
-| `dashboard` | `extractions/<category>.json`, `medication_administrations.json` and `progress.json`, `video/wounds/`, and the done markers (read-only) | a web page on port 8080 | none (CPU-only) |
+| `sync_agent` | `extractions/*.json`, `video/wounds/`, the exports, and the done markers (read-only) | nothing on the Jetson: it pushes them to the dashboard | none (CPU-only) |
+| `dashboard` | what the sync agent pushes (it never reads the sessions directory) | `DASHBOARD_DATA_DIR`, and a web page on port 8080 (Flask) | none (CPU-only) |
 
 The services find their sessions on disk; nothing tells them a session started or
 ended. The shared service logic is `WorkerService` in `common/service.py`. The server
@@ -378,7 +393,8 @@ server/                   the client's HTTP API (api.py: the routes; listener.py
 asr_service/              streaming speech recognition and diarization, segmented at speaker turns, sentence ends and pauses
 llm_extraction_service/   live ePCR, extracted per segment (prompts/, terminology_linker.py, terminology/index)
 video_service/            SAM 3 video segmentation
-dashboard/                web dashboard of a session's ePCR timeline (server.py, epcr.py, static/)
+sync_agent/               pushes the sessions to the dashboard (agent.py: the loops; cloud.py: the dashboard's ingest API; sessions.py: reading the session directories)
+dashboard/                web dashboard of a session's ePCR timeline, from what the sync agent pushes (app.py: the routes; store.py: what it keeps; epcr.py; static/)
 common/                   shared WorkerService, StreamingModel, config, logging, file helpers
 tests/                    unit tests (unit/), mock streaming client (e2e/), per-service integration tests (integration/), their Dockerfile
 sessions/                 one directory per session (created at runtime)
@@ -388,21 +404,43 @@ logs/                     one log file per service
 ## Dashboard
 
 The `dashboard` service serves a web page of a session's ePCR timeline at
-`http://<jetson-ip>:8080/` (`DASHBOARD_PORT`). It reads the extraction service's output in
-`extractions/` (each `<category>.json`, `medication_administrations.json` and `progress.json`)
-and re-reads it every 2 s, so the page follows a session as it is recorded.
+`http://<host>:8080/` (`DASHBOARD_PORT`). It belongs in the cloud: the Jetson is on cellular,
+behind the carrier's NAT, so nothing can connect to it. Instead the `sync_agent` service on the
+Jetson connects out and pushes the sessions to the dashboard (`SYNC_DASHBOARD_URL`), which keeps
+them (`DASHBOARD_DATA_DIR`) and serves the page from them; it never reads the sessions
+directory. For the demo both run on the Jetson (`docker-compose.yml`); deployed, run only the
+`dashboard` service on a server and point `SYNC_DASHBOARD_URL` at it. There is no
+authentication yet.
+
+The sync agent (`sync_agent/`, standard library only) is the only one that reads the sessions.
+Every 2 s (`SYNC_INTERVAL`) it works out each session's state from its done markers, and pushes
+its snapshot whenever it changed: the state, the extraction service's output in `extractions/`
+(each `<category>.json`, `medication_administrations.json` and `progress.json`) as written, and
+the wound images, uploaded before the snapshot that names them. On a second thread it uploads the
+exported recordings once the session has stopped recording, 1 MiB at a time (`SYNC_CHUNK_SIZE`),
+going on from where the dashboard's copy ends after a dropout or a restart, so a long upload
+never holds up the live view. It always pushes the latest state, never a change to replay, so a
+coverage dropout loses nothing: the next pass after it sends whatever changed meanwhile. A
+heartbeat every 10 s tells the dashboard the device is up, and answers with what the dashboard
+holds, so a dashboard that lost its data is sent it again. Only sessions at most a day old are
+pushed (`SYNC_MAX_AGE`), so a first start doesn't upload every old recording over cellular.
+
+The page re-reads the dashboard every 2 s, so it follows a session as it is recorded.
 `dashboard/epcr.py` builds the page's ePCR from them, without a model: each item is placed at
 its earliest quote, demographics show their latest statement and the mechanism of injury its
 latest description, and medications come from their administrations, so an infusion is a bar
 from when it was started to when it was stopped (or to the latest segment while it runs).
-It only reads the sessions directory, and the page loads nothing from the internet.
+The dashboard builds the ePCR, so the page can change without touching the Jetson, and the
+page loads nothing from the internet but the dashboard.
 
 - **Header:** sex and age (`demographics`), the mechanism of injury with when it was reported
   and its first quote, and the session's state, from its done markers: **Recording** until
   the server marks both recordings complete, then **Processing** until every service the
   session is for (its `session.json`) marks its output complete, then **Done**. A session
-  still recording or processing whose files haven't changed for `DASHBOARD_LIVE_WINDOW`
-  seconds shows as **Stalled** (a service may be down). A marker whose status isn't `ok`
+  still recording or processing whose files haven't changed for `SYNC_LIVE_WINDOW`
+  seconds shows as **Stalled** (a service may be down), and one the dashboard hasn't heard
+  from the device about for `DASHBOARD_OFFLINE_AFTER` seconds as **Offline** (no coverage, or
+  the Jetson is off). A marker whose status isn't `ok`
   (`failed`, `abandoned`, `aborted`) is added to the badge, e.g. *Done · extraction failed*,
   and turns it amber; its tooltip lists what the session still waits for and every problem.
   Only directories with a `session.json` are listed.
@@ -441,11 +479,15 @@ It only reads the sessions directory, and the page loads nothing from the intern
   All), and **Follow**, which keeps the latest events in view and turns off when you scroll
   back.
 
-The server is `dashboard/server.py` (standard library only); the page is `dashboard/static/`.
-Its JSON is also available directly: `GET /api/sessions` lists the sessions, and
-`GET /api/sessions/<id>` returns one session with its ePCR (`epcr`) and its wound images
-(`wounds`: `[{name, time, seconds, url, boxes}]`), each served at `GET /api/sessions/<id>/wounds/<name>`
-(`.jpg`, `.jpeg` or `.png`, and the `.box` file of its bounding boxes at `boxes`).
+The dashboard's server is `dashboard/app.py` (Flask; what it keeps: `store.py`); the page is
+`dashboard/static/`. Its JSON is also available directly: `GET /api/sessions` lists the
+sessions, and `GET /api/sessions/<id>` returns one session with its ePCR (`epcr`), its wound images
+(`wounds`: `[{name, time, seconds, url, boxes}]`), each served at
+`GET /api/sessions/<id>/wounds/<name>` (`.jpg`, `.jpeg` or `.png`, and the `.box` file of its
+bounding boxes at `boxes`), and its download, `GET /api/sessions/<id>/download`, once the
+recordings are uploaded. The sync agent's side is `/ingest/...` (see `dashboard/app.py`): a
+heartbeat, what the dashboard holds of a session, and `PUT`s of its snapshot, wound files and
+recording pieces.
 
 ## Testing the live stack
 
@@ -532,11 +574,12 @@ run it from a checkout of this repository (or pass `--audio-file` / `--video-fil
 `tests/unit/` tests the services' logic without models or GPUs: the `WorkerService` session
 loop, the extraction and video services (with fake models), the extraction model's and Sam3's
 per-session steps (with the model stubbed), the video service's `FrameReader`, and the server's
-API, upload stores and converters. There is a directory per service (`tests/unit/asr_service/`,
+API, upload stores and converters, the sync agent's view of the sessions, the dashboard's
+API, and the agent pushing to a real dashboard. There is a directory per service (`tests/unit/asr_service/`,
 `server/`, ..., and `common/` for what the services share), with a file per part of it
 (`test_asr_reader.py`, `test_asr_model.py`, ...). Run them in the tests image (`docker compose
---profile test build e2e_test`), which has everything they need: pytest, numpy, Pillow and a
-full ffmpeg (the server's), with no GPU:
+--profile test build e2e_test`), which has everything they need: pytest, numpy, Pillow, Flask (the
+dashboard's) and a full ffmpeg (the server's), with no GPU:
 
 ```bash
 docker run --rm -v "$PWD":/repo -w /repo --entrypoint python3 jetson_model_framework-tests \
@@ -545,7 +588,7 @@ docker run --rm -v "$PWD":/repo -w /repo --entrypoint python3 jetson_model_frame
 
 They also run on the host (`python3 -m pytest tests/unit`, with pytest, numpy and Pillow), but
 the tests that need a full ffmpeg skip there: the `FrameReader` tests and two upload tests, which
-decode real AAC and H.264.
+decode real AAC and H.264. So do the dashboard's tests and the sync agent's pushing to it, without Flask.
 
 ## Integration tests
 

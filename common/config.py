@@ -59,9 +59,14 @@ def shared_paths(get: Callable[[str, Callable[[str], Any], Any], Any], log_name:
     SESSIONS_DIR is the sessions root and LOGS_DIR holds <log_name>.log; a directory that
     is unset keeps the default. Returns sessions_dir, log_level and log_file for Config(**...).
     """
+    return {"sessions_dir": get("SESSIONS_DIR", str, defaults.sessions_dir), **log_settings(get, log_name, defaults)}
+
+
+def log_settings(get: Callable[[str, Callable[[str], Any], Any], Any], log_name: str, defaults: Any) -> dict[str, Any]:
+    """log_level (LOG_LEVEL) and log_file (<LOGS_DIR>/<log_name>.log), for Config(**...), for a
+    process that doesn't read the sessions directory (the dashboard); unset keeps the default."""
     logs_dir = get("LOGS_DIR", str, None)
     return {
-        "sessions_dir": get("SESSIONS_DIR", str, defaults.sessions_dir),
         "log_level": get("LOG_LEVEL", str, defaults.log_level),
         "log_file": os.path.join(logs_dir, f"{log_name}.log") if logs_dir else defaults.log_file,
     }

@@ -156,12 +156,13 @@ services:
         source: ./hf_cache
         target: /root/.cache/huggingface
 
-  # Web dashboard of a session's ePCR timeline (dashboard/), read-only over the sessions directory.
-  # Open http://<jetson-ip>:${DASHBOARD_PORT:-8080}/ in a browser.
-  dashboard:
+  # Pushes the sessions to the dashboard (sync_agent/), read-only over the sessions directory.
+  # The Jetson is on cellular, behind the carrier's NAT, so it connects out to the dashboard at
+  # SYNC_DASHBOARD_URL; nothing connects to it.
+  sync_agent:
     build:
       context: .
-      dockerfile: dashboard/Dockerfile
+      dockerfile: sync_agent/Dockerfile
     restart: unless-stopped
     env_file:
       - path: .env
@@ -171,6 +172,38 @@ services:
         source: ./sessions
         target: ${SESSIONS_DIR:-/sessions}
         read_only: true
+      - type: bind
+        source: ./logs
+        target: ${LOGS_DIR:-/logs}
+      # Code is mounted over the copy baked into the image; restart the service to pick up edits.
+      - type: bind
+        source: ./common
+        target: /app/common
+        read_only: true
+      - type: bind
+        source: ./sync_agent
+        target: /app/sync_agent
+        read_only: true
+    # Host networking, so the default SYNC_DASHBOARD_URL (127.0.0.1) reaches the dashboard below.
+    network_mode: host
+
+  # Web dashboard of a session's ePCR timeline (dashboard/, Flask). It belongs in the cloud: it
+  # keeps what the sync agent pushes (in ./dashboard_data) and serves the page from it, never
+  # reading the sessions directory. Here it runs on the Jetson too, for the demo; deployed, run
+  # only this service on a server, and point SYNC_DASHBOARD_URL at it.
+  # Open http://<host>:${DASHBOARD_PORT:-8080}/ in a browser.
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - type: bind
+        source: ./dashboard_data
+        target: ${DASHBOARD_DATA_DIR:-/data}
       - type: bind
         source: ./logs
         target: ${LOGS_DIR:-/logs}

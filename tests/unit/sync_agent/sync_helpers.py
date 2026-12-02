@@ -1,4 +1,4 @@
-"""Sessions as the dashboard sees them, for its tests: the services, recordings and outputs a
+"""Sessions as the sync agent sees them, for its tests: the services, recordings and outputs a
 session has, and markers and file ages to set its state with."""
 
 import json

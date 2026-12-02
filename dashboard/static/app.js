@@ -12,8 +12,10 @@ const LABEL_GAP = 14;           // px between labels on the same row
 const ROW_H = 62;               // px per label row
 const STEM_MIN = 18;            // px of stem below the nearest row
 const MAX_ROWS = 3;             // label rows per lane; events beyond them get a dot only (details on hover)
-// A session's state (dashboard/server.py, Sessions.summary) as the status badge words it.
-const STATE_LABELS = { recording: "Recording", processing: "Processing", done: "Done", stalled: "Stalled" };
+// A session's state (sync_agent/sessions.py, Sessions.summary; "offline" from dashboard/store.py,
+// Store.summary) as the status badge words it.
+const STATE_LABELS = { recording: "Recording", processing: "Processing", done: "Done", stalled: "Stalled",
+                       offline: "Offline" };
 // Patient condition kinds that go on the injuries panel (mental status doesn't).
 const INJURY_KINDS = new Set(["complaint", "finding", "suspected_injury"]);
 
@@ -242,7 +244,8 @@ function renderHeader(agg, detail) {
 }
 
 // The download button: a link to the zip of the session's recordings once the server has
-// stopped recording and exported them (detail.download), else disabled, saying why.
+// stopped recording and exported them, and the Jetson has uploaded them (detail.download), else
+// disabled, saying why.
 function renderDownload(detail) {
   const link = $("download");
   const download = detail && detail.download;
@@ -258,7 +261,7 @@ function renderDownload(detail) {
     const recording = asList(detail && detail.waiting).some((w) => w.endsWith("recording"));
     link.title = !detail ? "No session"
       : recording ? "The recordings can be downloaded once the session has ended"
-      : "No exported recordings (yet)";
+      : "The recordings haven't been uploaded from the device (yet)";
   }
 }
 
