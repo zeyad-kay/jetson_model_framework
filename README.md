@@ -312,7 +312,7 @@ session (see below).
 
 | Service | Reads | Writes | Model |
 |---|---|---|---|
-| `server` | the client's commands and uploads | `audio/audio.aac` (as uploaded) → `audio/audio.pcm` → `audio.mp3`, `video/video.ts` (the uploaded chunks, remuxed) → `video.mp4` | none (CPU-only) |
+| `server` | the client's commands and uploads | `audio/audio.aac` (as uploaded) → `audio/audio.pcm` → `audio.mp3`, `video/video.ts` (the uploaded chunks, remuxed) → `video.mp4` (remuxed, not re-encoded) | none (CPU-only) |
 | `asr_service` | `audio/audio.pcm` | `transcript/segments.json` (`[{"segment_id", "start", "end", "text": [{"word", "start", "end", "speaker"}]}, ...]`; `speaker` numbers the session's speakers from 0 in order of arrival, `null` if no one was heard yet, and is there only with `ASR_DIARIZE`) | `nvidia/nemotron-3.5-asr-streaming-0.6b`, with `nvidia/Nemotron-3-Diarization` |
 | `llm_extraction_service` | `transcript/segments.json` | the ePCR as a log of per-segment records: `extractions/<category>.json` (one file per category: `medications`, `interventions`, `vital_signs`, `mechanism_of_injury`, `demographics`, `medical_history`, `patient_condition` (complaints, mental status, abnormal findings and suspected injuries, each with its clinical name and body site when stated); `[{"segment", "extractions": [...]}, ...]`, a record for each segment that stated something new for the category; each validated against `llm_extraction_service/schema.py`, with each quote a `{"text", "time"}` object; medications are actions on administrations, a bolus given or an infusion started, each with an id, then updated by id: details stated later, a new rate, stopped), `medication_administrations.json` (each administration's current state, merged from those actions) and `progress.json` (the last segment taken in), then `extractions.done` when the session's last segment is in | `Qwen/Qwen3-4B-Instruct-2507` |
 | `video_service` | `video/video.ts` | `video/wounds/*.jpg` and `*.box`, and `video/progress.json` (how far it got) | `facebook/sam3` |
@@ -603,7 +603,7 @@ marks the input complete, waits for the service to finish and checks its output.
 |---|---|---|---|
 | `docker compose run --rm asr_test` | `asr_service` | `asr/inputs/audio.mp3`, in real time | transcript word error rate against the ground truth (at most `--max-wer`, 0.15 by default) and segment boundaries |
 | `docker compose run --rm video_test` | `video_service` | `video/inputs/video.mp4`, in real time | `video/wounds/*.jpg` frames were written, each with a `.box` file of bounding boxes |
-| `docker compose run --rm server_test` | `server` | `server/inputs/audio.mp3`, recorded to AAC, and `server/inputs/video.mp4` (looped), recorded to 2 s MP4 chunks (`--chunk-seconds`), in real time for 6 s at a time (`--seconds`) and uploaded every 2 s (`--upload-interval`), as the phone app does | only what needs the deployed server (the API's replies are unit tested): upload URLs at the address it was reached at, and the configured services named in the start's reply and `session.json` on the sessions volume; after the stop, the server holding all of both, `audio.aac` byte for byte the recording and `audio.pcm` byte for byte the recording decoded in one go (6 s of 16 kHz audio) and every recorded frame in `video.ts`, both marked `ok`, `audio.mp3` and `video.mp4` exported; then, for uploads its ffmpeg can't read, audio that isn't AAC marked `failed` and an unreadable MP4 chunk set aside in `video/rejected/`, the video going on without it |
+| `docker compose run --rm server_test` | `server` | `server/inputs/audio.aac` (16 kHz mono AAC-LC, ADTS) and `server/inputs/video.mp4` (H.264 with a keyframe every 2 s), media already encoded as the phone app encodes it, replayed without re-encoding in real time: the audio as a growing file uploaded every 2 s (`--upload-interval`), the video in 2 s MP4 chunks (`--chunk-seconds`). Make them, and the ground truth in `server/ground_truth/`, from any audio and video with the ffmpeg commands in `tests/integration/server/main.py`'s docstring | only what needs the deployed server (the API's replies are unit tested): upload URLs at the address it was reached at, and the configured services named in the start's reply and `session.json` on the sessions volume; after the stop, the server holding all of both, both marked `ok`, and, against `server/ground_truth/`: `audio.aac`, `audio.pcm` and `audio.mp3` byte for byte, `video.ts` and `video.mp4` decoding to its frames, every one, in order (their container bytes differ: the server builds them chunk by chunk); then, for uploads its ffmpeg can't read, audio that isn't AAC marked `failed` and an unreadable MP4 chunk set aside in `video/rejected/`, the video going on without it |
 | `docker compose run --rm llm_extraction_test` | `llm_extraction_service` | `extraction/inputs/segments.json`, one segment every 5 s (`--interval`) | a `<category>.json` of records per category (each for an input segment, in order, not empty), every quote time inside its record's segment, a unique id for each medication administration and an earlier one for each update, `medication_administrations.json` with each once, `progress.json` naming the last segment, `extractions.done`; then a report of the extractions' score against `extraction/ground_truth/` |
 
 ### Run a test
@@ -623,8 +623,13 @@ a real session finishes it before it picks up the test's.
 `server_test` is the other way round: it drives the server like the phone app and needs only
 the server (`docker compose up -d server`), no GPU and no model services. Don't run it during
 a real session, since starting a session ends the active one. The server's sessions name
-every model service, so any that are running also work on the test's sessions (a few seconds
-of media each). Its sessions stay in `sessions/<id>/`; their ids are in its log.
+every model service, so any that are running also work on the test's sessions (minutes
+of media each with the full inputs). Its sessions stay in `sessions/<id>/`; their ids are in its
+log. Its inputs are already encoded as the app encodes them, and replayed as they are, so the
+run takes as long as the longer input. What the server makes of them is compared with
+`server/ground_truth/`, made by the server's own ffmpeg commands in the tests image, which gives
+the same bytes because the tests and server images install the same ffmpeg from Ubuntu. The test
+refuses to start if the inputs aren't the ground truth's copies (`audio.aac`, `video.mp4`).
 
 A test exits non-zero if any check fails. Its output goes to a log file, not the console (which
 only shows the file's path): `logs/tests/<service>-<YYYYmmdd-HHMMSS>.log`, one per run, with each
@@ -649,7 +654,7 @@ Options go after the test's name, e.g. `docker compose run --rm llm_extraction_t
 | `llm_extraction_test` | `--interval <s>` | seconds between segments; `0` writes them all at once |
 | `llm_extraction_test` | `--score /sessions/<id>` | only log the score report for an earlier session; the service isn't contacted |
 | `llm_extraction_test` | `--ground-truth <dir>` | score against other ground truth |
-| `server_test` | `--seconds <s>`, `--chunk-seconds <s>` | how long each recording lasts (default 6), and each video chunk (default 2; at most half the recording) |
+| `server_test` | `--audio-file <aac>`, `--video-file <mp4>`, `--ground-truth <dir>`, `--chunk-seconds <s>` | the inputs (default `server/inputs/audio.aac` and `video.mp4`), the ground truth for them (default `server/ground_truth/`), and each video chunk's length, the video's keyframe interval (default 2; at most half the video) |
 | `server_test` | `--host <ip>`, `--port <n>` | where the server is (default `127.0.0.1:8000`) |
 
 Paths are inside the test container, where `tests/integration/` is at `/tests/integration/`

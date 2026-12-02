@@ -12,6 +12,11 @@ video   a series of self-contained MP4 files, each starting on a keyframe, a lin
         list (chunks.csv) as each is finished (video_record_cmd). VideoUploader uploads each
         finished chunk in turn, from the server's count of the chunks it holds.
 
+The *_record_cmd commands encode any audio or video as the app does. The *_copy_cmd commands
+replay media already encoded that way (an AAC file, H.264 video) without re-encoding it,
+so what is uploaded is that media itself: the server's integration test compares what the
+server makes of it with the ground truth for that media.
+
 Only the standard library is used.
 """
 
@@ -68,6 +73,32 @@ def video_record_cmd(ffmpeg: str, source: Path, out_dir: Path, seconds: Optional
     if seconds is not None:
         cmd += ["-t", f"{seconds:g}"]
     return cmd + ["-f", "segment", "-segment_time", f"{chunk_seconds:g}", "-segment_format", "mp4",
+                  "-reset_timestamps", "1", "-segment_list", str(out_dir / CHUNK_LIST),
+                  "-segment_list_type", "csv", str(out_dir / "chunk%06d.mp4")]
+
+
+def audio_copy_cmd(ffmpeg: str, source: Path, out: Path, realtime: bool = True) -> list[str]:
+    """The ffmpeg command that replays `source`, AAC in ADTS (as audio_record_cmd records it), to
+    `out` as the app writes its recording: growing as it goes, paced like a live mic with
+    realtime (-re). A stream copy: `out` ends up `source`, byte for byte."""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y"]
+    if realtime:
+        cmd.append("-re")
+    return cmd + ["-i", str(source), "-vn", "-c:a", "copy", "-f", "adts", "-flush_packets", "1", str(out)]
+
+
+def video_copy_cmd(ffmpeg: str, source: Path, out_dir: Path, chunk_seconds: float = 2.0,
+                   realtime: bool = True) -> list[str]:
+    """The ffmpeg command that replays `source`, H.264 video, to MP4 chunks in out_dir as
+    video_record_cmd records them (chunk000000.mp4, ..., and chunks.csv), paced like a live camera
+    with realtime (-re). A stream copy: the chunks hold `source`'s frames, unchanged. A chunk can
+    only start on a keyframe, so `source` needs one every chunk_seconds (video_record_cmd's
+    -force_key_frames)."""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y"]
+    if realtime:
+        cmd.append("-re")
+    return cmd + ["-i", str(source), "-map", "0:v:0", "-c:v", "copy",
+                  "-f", "segment", "-segment_time", f"{chunk_seconds:g}", "-segment_format", "mp4",
                   "-reset_timestamps", "1", "-segment_list", str(out_dir / CHUNK_LIST),
                   "-segment_list_type", "csv", str(out_dir / "chunk%06d.mp4")]
 

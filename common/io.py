@@ -55,7 +55,7 @@ def write_jpeg(path: Union[str, Path], image: "np.ndarray", quality: int = 90) -
 
 
 def _ffmpeg_to(output: Path, args: list[str], what: str, log: logging.Logger) -> bool:
-    """Runs ffmpeg with `args` (its input options), writing to `output` atomically: to
+    """Runs ffmpeg with `args` (everything before the output), writing to `output` atomically: to
     <stem>.tmp<suffix> (ffmpeg picks the format from the suffix), renamed over `output` once
     ffmpeg succeeds, so whoever sees `output` sees all of it. True on success; a failure is
     logged to `log`, and leaves no partial file."""
@@ -90,9 +90,11 @@ def pcm_to_mp3(
 
 
 def ts_to_mp4(ts_path: Union[str, Path], mp4_path: Union[str, Path], log: logging.Logger) -> bool:
-    """Converts raw mpeg-ts to an mp4, written atomically. True on success; failures are logged to `log`."""
+    """Remuxes MPEG-TS to an mp4, written atomically: the video as it is, not re-encoded (-c copy),
+    so it keeps every frame of the recording and takes seconds, not a re-encode's minutes. True on
+    success; failures are logged to `log`."""
     ts_path = Path(ts_path)
     if not ts_path.exists() or ts_path.stat().st_size == 0:
         log.warning("no video to convert at %s", ts_path)
         return False
-    return _ffmpeg_to(Path(mp4_path), ["-i", str(ts_path)], "ts to mp4", log)
+    return _ffmpeg_to(Path(mp4_path), ["-i", str(ts_path), "-map", "0:v:0", "-c:v", "copy"], "ts to mp4", log)
