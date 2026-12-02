@@ -5,7 +5,8 @@ extraction/inputs/segments.json into <session>/transcript/segments.json one segm
 at a time, --interval seconds apart, the way the ASR service writes closed
 segments (the whole list so far, replaced atomically). After the last segment
 it marks the file complete (segments.json.done, as the ASR does), waits for the
-service to finish (it extracts what is left, then ends), and checks:
+service to finish (it extracts what is left, then marks extractions/extractions.done, which
+must say {"status": "ok"}), and checks:
 
     extractions/<category>.json       one per category: its records, [{"segment",
                                       "extractions": [{...}, ...]}, ...], one per input
@@ -19,7 +20,6 @@ service to finish (it extracts what is left, then ends), and checks:
     extractions/medication_administrations.json
                                       each administration once, merged from those actions
     extractions/progress.json         the last input segment's id, start and end
-    extractions/extractions.done      created, marking the files final
 
 Then it logs a score that never fails the test. It compares all the extracted items
 with extraction/ground_truth/<category>.json, which holds records like the service's
@@ -394,8 +394,6 @@ def verify(session_dir: Path, session_id: str, checks: harness.Checks,
     checks.check(progress == {"segment": final["segment_id"], "start": final["start"], "end": final["end"]},
                  f"progress.json names the last segment ({final['segment_id']}); got {progress}")
 
-    checks.check((directory / "extractions.done").is_file(), "extractions.done was created")
-
     # --- the model's answers, against the ground truth (a report, never a failure) ---
     result = score(extractions, truth_dir)
 
@@ -434,7 +432,7 @@ def main() -> None:
                f"<session>/transcript/segments.json, {args.interval:g}s apart")
     verify_fn = functools.partial(verify, segments=segments, log_file=args.log_file, truth_dir=args.ground_truth)
     harness.run("llm_extraction_service", args, segments_feed(segments, args.interval), dry_run, verify_fn,
-                "transcript/segments.json")
+                "transcript/segments.json", "extractions/extractions")
 
 
 if __name__ == "__main__":

@@ -273,6 +273,12 @@ services:
       - type: bind
         source: ./logs/tests
         target: /logs/tests
+      # The Docker socket, for --restart-after: the test kills the service's container
+      # mid-session and starts it again (tests/integration/docker_api.py). It gives the test
+      # container control of Docker on this machine.
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
 
   video_test:
     <<: *service_test
