@@ -10,6 +10,7 @@ checks them right after the reply.
 
 import http.client
 import json
+import socket
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Optional
@@ -248,3 +249,90 @@ def test_an_upload_to_a_finished_session_is_gone(server: Server) -> None:
     assert status == 410 and body["received"] == 2
     status, body = request(connect(), "PUT", f"/sessions/{session_id}/video/0", b"zero")
     assert status == 410 and body["received"] == 0
+
+
+# --- Expect: 100-continue -----------------------------------------------------------------------
+
+def open_socket(connect: Callable[[], http.client.HTTPConnection]) -> socket.socket:
+    c = connect()
+    return socket.create_connection((c.host, c.port), timeout=5)
+
+
+def send_headers(sock: socket.socket, path: str, length: int) -> None:
+    """A PUT's headers, waiting for "100 Continue" before its body."""
+    sock.sendall(f"PUT {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {length}\r\n"
+                 "Expect: 100-continue\r\n\r\n".encode())
+
+
+def read_head(sock: socket.socket) -> bytes:
+    """A response's status line and headers, read a byte at a time (nothing past them)."""
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        byte = sock.recv(1)
+        assert byte, f"the connection ended after {head!r}"
+        head += byte
+    return head
+
+
+def read_reply(sock: socket.socket) -> tuple[bytes, Any]:
+    """A final response: (its head, its JSON body)."""
+    head = read_head(sock)
+    length = int(next(line.split(b":")[1] for line in head.split(b"\r\n")
+                      if line.lower().startswith(b"content-length:")))
+    body = b""
+    while len(body) < length:
+        body += sock.recv(length - len(body))
+    return head, json.loads(body)
+
+
+def test_an_upload_that_waits_for_100_continue_is_sent_it_then_stored(server: Server) -> None:
+    sessions, connect = server
+    session_id = start(connect)["session_id"]
+    with open_socket(connect) as sock:
+        send_headers(sock, f"/sessions/{session_id}/audio?offset=0", 4)
+        assert read_head(sock).startswith(b"HTTP/1.1 100 ")
+        sock.sendall(b"abcd")
+        head, body = read_reply(sock)
+        assert head.startswith(b"HTTP/1.1 200 ") and body == {"received": 4}
+        # The connection stays open for the next request.
+        send_headers(sock, f"/sessions/{session_id}/video/0", 4)
+        assert read_head(sock).startswith(b"HTTP/1.1 100 ")
+        sock.sendall(b"zero")
+        head, body = read_reply(sock)
+        assert head.startswith(b"HTTP/1.1 200 ") and body == {"received": 1}
+    assert get(sessions, session_id).audio_aac.read_bytes() == b"abcd"
+
+
+def test_an_upload_that_waits_for_100_continue_is_refused_without_its_body(server: Server) -> None:
+    """A refused upload gets only its reply, no "100 Continue", so its body is never sent; the
+    server then closes the connection."""
+    sessions, connect = server
+    session_id = start(connect)["session_id"]
+    audio, video = f"/sessions/{session_id}/audio", f"/sessions/{session_id}/video"
+    assert request(connect(), "PUT", f"{audio}?offset=0", b"ab") == (200, {"received": 2})
+    for path, length, status, extra in [
+        (f"{audio}?offset=0", 2, 409, {"received": 2}),  # a retry
+        (f"{audio}?offset=2", 101, 413, {"max_bytes": 100}),  # too large
+        (f"{video}/3", 4, 409, {"received": 0}),  # a gap
+        ("/sessions/nope/audio?offset=0", 2, 404, {}),
+    ]:
+        with open_socket(connect) as sock:
+            send_headers(sock, path, length)
+            head, body = read_reply(sock)
+            assert head.startswith(f"HTTP/1.1 {status} ".encode()), (path, head)
+            assert b"\r\nConnection: close\r\n" in head
+            assert {key: body[key] for key in extra} == extra, path
+            assert sock.recv(1) == b""  # closed: the server waits for no body
+    assert get(sessions, session_id).audio.received() == 2
+
+
+def test_a_client_that_sends_its_body_without_waiting_for_100_continue(server: Server) -> None:
+    """Expect: 100-continue with the body sent at once (as a client that gave up waiting does):
+    stored when it is the next piece, refused (and its body dropped) when it isn't."""
+    sessions, connect = server
+    session_id = start(connect)["session_id"]
+    url, expect = f"/sessions/{session_id}/audio", {"Expect": "100-continue"}
+    assert request(connect(), "PUT", f"{url}?offset=0", b"abcd", expect) == (200, {"received": 4})
+    status, body = request(connect(), "PUT", f"{url}?offset=0", b"abcd", expect)
+    assert status == 409 and body["received"] == 4
+    assert get(sessions, session_id).audio_aac.read_bytes() == b"abcd"

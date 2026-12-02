@@ -9,6 +9,10 @@ the pattern took from the path) returns (status, dict), sent back as JSON. A han
 request by raising HttpError. A request no route takes gets 404, or 405 if its path is another
 method's. There are helpers for the usual checks: Request.limit() and whole_number().
 
+A client may send a request's headers with "Expect: 100-continue" and wait for "100 Continue"
+before sending its body. The server sends it only when the handler starts reading the body, so a
+request refused before then (a 409, a 413, ...) is refused without its body ever being sent.
+
 It knows nothing of the server's URLs or what they do; that is api.py.
 """
 
@@ -57,15 +61,26 @@ class Body:
 
     Raises BodyCutOff if the connection ends first. What the handler doesn't read is read and
     dropped after the reply, and the connection is then closed (see _Handler._drain).
+    `before_read`, if given, is called once, before the first read: the listener sends
+    "100 Continue" there to a client that waits for it (see _Handler.handle_expect_100).
     """
 
-    def __init__(self, stream: io.BufferedIOBase, length: int) -> None:
+    def __init__(self, stream: io.BufferedIOBase, length: int,
+                 before_read: Optional[Callable[[], None]] = None) -> None:
         self._stream = stream
         self.length = length
         self.remaining = length
+        self._before_read = before_read
+
+    def _start(self) -> None:
+        """Calls before_read, the first time there is something to read."""
+        if self._before_read is not None and self.remaining:
+            before_read, self._before_read = self._before_read, None
+            before_read()
 
     def read(self) -> bytes:
         """All of the body (what is left of it)."""
+        self._start()
         data = self._stream.read(self.remaining)
         self.remaining -= len(data)
         if self.remaining:
@@ -74,6 +89,7 @@ class Body:
 
     def save(self, path: Union[str, Path], block_size: int = 1024 * 1024) -> None:
         """Writes the body (what is left of it) to `path`, a block at a time: it may be large."""
+        self._start()
         with open(path, "wb") as out:
             while self.remaining:
                 data = self._stream.read(min(block_size, self.remaining))
@@ -169,6 +185,19 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive: a client can send every request on one connection
     timeout = 30  # seconds a client may stall mid-request before its connection is dropped
     server_version = "jetson-server"
+    _expect_continue = False  # this request's client waits for "100 Continue" before its body
+
+    def handle_expect_100(self) -> bool:
+        """For a request with "Expect: 100-continue": notes that its client waits, and sends
+        nothing yet. "100 Continue" goes out when the handler starts reading the body
+        (_send_continue); a request refused before then gets only its reply, and its body is
+        never sent. (The standard library would send "100 Continue" at once.)"""
+        self._expect_continue = True
+        return True
+
+    def _send_continue(self) -> None:
+        self.send_response_only(HTTPStatus.CONTINUE)
+        self.end_headers()
 
     def do_GET(self) -> None:
         self._handle()
@@ -180,6 +209,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle()
 
     def _handle(self) -> None:
+        expect_continue, self._expect_continue = self._expect_continue, False
         header = self.headers.get("Content-Length")
         if header is None and (self.command == "PUT" or "Transfer-Encoding" in self.headers):
             return self._reply(HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length is required"})
@@ -192,7 +222,7 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         local, port = self.connection.getsockname()[:2]
         host = self.headers.get("Host") or f"{url_host(local)}:{port}"
-        body = Body(self.rfile, length)
+        body = Body(self.rfile, length, self._send_continue if expect_continue else None)
         request = Request(self.command, url.path, dict(parse_qsl(url.query)), host, body)
         try:
             status, reply = self.server.router.handle(request)
@@ -203,6 +233,9 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             log.exception("error handling %s %s", self.command, self.path)
             status, reply = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"}
+        # The body wasn't all read: the connection is closed after the reply, its rest read and
+        # dropped first. A client that waits for "100 Continue" and wasn't sent it sends no body
+        # (unless it gave up waiting), and hangs up once it has the reply.
         if body.remaining:
             self.close_connection = True
         self._reply(status, reply)

@@ -214,6 +214,13 @@ at a time per stream keeps each in order.
 
 An upload is stored whole or not at all: one whose body is cut off keeps nothing.
 
+A client may send an upload's headers with `Expect: 100-continue` and wait for `100 Continue`
+before sending its body (OkHttp does when the request has the header). The server sends it only
+once the upload has been checked: a refused upload (`409`, `413`, `404`, `410`, `400`) gets
+its reply instead, and its body is never sent. That matters most for a retried video chunk
+(its reply was lost): without the header, all of it goes up again only to be refused. The
+connection is closed after a refusal either way.
+
 **Audio** is **one continuous AAC stream in ADTS format**, recorded to a file that grows
 (Android: `MediaRecorder` with `OutputFormat.AAC_ADTS`; iOS: Core Audio's
 `kAudioFileAAC_ADTSType`; or an encoder whose frames get a 7-byte ADTS header each). Not M4A,
