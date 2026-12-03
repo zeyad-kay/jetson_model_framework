@@ -3,7 +3,8 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Optional, Union
+from types import TracebackType
+from typing import Any, Optional, Union
 
 from common.log import get_logger
 
@@ -20,13 +21,13 @@ class WorkerServiceClient:
     last check, or None before the first one.
     """
 
-    def __init__(self, path: Union[str, Path], status_timeout: float):
+    def __init__(self, path: Union[str, Path], status_timeout: float) -> None:
         self.path = Path(path)
         self.name = self.path.stem
         self._status_timeout = status_timeout
         self.up: Optional[bool] = None
 
-    def status(self) -> Optional[dict]:
+    def status(self) -> Optional[dict[str, Any]]:
         """The service's last heartbeat, or None if it has none (or it can't be read right now)."""
         try:
             status = json.loads(self.path.read_text(encoding="utf-8"))
@@ -67,7 +68,7 @@ class WorkerServiceManager:
         status_timeout: float,
         monitor_interval: float,
         monitor: bool = True,
-    ):
+    ) -> None:
         self._services: dict[str, WorkerServiceClient] = {}
         for path in paths:
             service = WorkerServiceClient(path, status_timeout)
@@ -110,6 +111,14 @@ class WorkerServiceManager:
         """Stops monitoring, if it is on."""
         if self.monitor:
             self.stop_monitoring()
+
+    def __enter__(self) -> "WorkerServiceManager":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
+                 tb: Optional[TracebackType]) -> None:
+        self.stop()
 
     def start_monitoring(self) -> None:
         """Checks every service each monitor_interval in a background thread. A no-op if already running."""

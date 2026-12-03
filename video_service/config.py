@@ -13,7 +13,7 @@ class Config:
     status_path: Optional[str] = "/run/status/video_service.json"
     # Sessions created longer ago than this (seconds) are never picked up.
     max_session_age: float = 24 * 3600
-    # Seconds without a new input or any change in a session's folder, while its input isn't
+    # Seconds without a new input or any change in a session's directory, while its input isn't
     # marked complete, before the service gives up on it.
     abandon_timeout: float = 1800.0
     # Text prompt naming what SAM 3 segments.

@@ -3,7 +3,10 @@ import logging
 import os
 import subprocess
 from pathlib import Path
-from typing import Union
+from typing import TYPE_CHECKING, Any, Union
+
+if TYPE_CHECKING:
+    import numpy as np  # only the services that write images need numpy
 
 
 def write_text(path: Union[str, Path], text: str) -> None:
@@ -15,7 +18,7 @@ def write_text(path: Union[str, Path], text: str) -> None:
     os.replace(tmp, path)
 
 
-def write_json(path: Union[str, Path], obj) -> None:
+def write_json(path: Union[str, Path], obj: Any) -> None:
     """Writes obj as JSON, replacing the file atomically so readers never see a partial write."""
     write_text(path, json.dumps(obj, indent=1, ensure_ascii=False))
 
@@ -32,7 +35,7 @@ def done_marker(path: Union[str, Path]) -> Path:
 
 
 def write_done(path: Union[str, Path], status: str = "ok") -> None:
-    """Marks `path` (a file or a folder) complete: writes done_marker(path) as {"status": status}.
+    """Marks `path` (a file or a directory) complete: writes done_marker(path) as {"status": status}.
 
     status is "ok", or why it ended otherwise ("failed"). Written even after a failure, so
     whoever waits for `path` stops waiting.
@@ -40,7 +43,7 @@ def write_done(path: Union[str, Path], status: str = "ok") -> None:
     write_json(done_marker(path), {"status": status})
 
 
-def write_jpeg(path: Union[str, Path], image, quality: int = 90) -> None:
+def write_jpeg(path: Union[str, Path], image: "np.ndarray", quality: int = 90) -> None:
     """Writes an HxWx3 uint8 RGB array as a JPEG, replacing the file atomically so readers never see a partial write."""
     from PIL import Image  # only the services that write images need Pillow
 
@@ -52,7 +55,7 @@ def write_jpeg(path: Union[str, Path], image, quality: int = 90) -> None:
 
 
 def _ffmpeg_to(output: Path, args: list[str], what: str, log: logging.Logger) -> bool:
-    """Runs ffmpeg with `args` (its input options), writing to `output` atomically: to
+    """Runs ffmpeg with `args` (everything before the output), writing to `output` atomically: to
     <stem>.tmp<suffix> (ffmpeg picks the format from the suffix), renamed over `output` once
     ffmpeg succeeds, so whoever sees `output` sees all of it. True on success; a failure is
     logged to `log`, and leaves no partial file."""
@@ -87,9 +90,11 @@ def pcm_to_mp3(
 
 
 def ts_to_mp4(ts_path: Union[str, Path], mp4_path: Union[str, Path], log: logging.Logger) -> bool:
-    """Converts raw mpeg-ts to an mp4, written atomically. True on success; failures are logged to `log`."""
+    """Remuxes MPEG-TS to an mp4, written atomically: the video as it is, not re-encoded (-c copy),
+    so it keeps every frame of the recording and takes seconds, not a re-encode's minutes. True on
+    success; failures are logged to `log`."""
     ts_path = Path(ts_path)
     if not ts_path.exists() or ts_path.stat().st_size == 0:
         log.warning("no video to convert at %s", ts_path)
         return False
-    return _ffmpeg_to(Path(mp4_path), ["-i", str(ts_path)], "ts to mp4", log)
+    return _ffmpeg_to(Path(mp4_path), ["-i", str(ts_path), "-map", "0:v:0", "-c:v", "copy"], "ts to mp4", log)

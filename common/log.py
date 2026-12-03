@@ -4,7 +4,7 @@ from typing import Optional, Union
 
 FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
 
-_configured = set()
+_configured: set[str] = set()
 
 
 def setup_logging(
@@ -25,7 +25,7 @@ def setup_logging(
     root.setLevel(level)
     root.propagate = False  # don't double-log through the global root logger
 
-    handlers = []
+    handlers: list[logging.Handler] = []
     if log_file is not None:
         path = Path(log_file)
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,34 +1,88 @@
-"""Integration test for the server, on its own: drives it over its control port as the phone app
-does, publishes short clips to it over RTSP, and checks what it recorded and how it answers.
+"""Integration test for the server, on its own: drives its HTTP API as the phone app does,
+uploads audio and video to it as the app records them, and checks what it made of them against
+the ground truth.
 
 Needs only the server running: no GPU and no model services.
 
     docker compose up -d server
     docker compose run --rm server_test
-    docker compose run --rm server_test --seconds 10
+    docker compose run --rm server_test --no-restart    # without crashing the server
 
-Run it only while no real session is in progress: start_session ends the session that is
+Run it only while no real session is in progress: starting a session ends the one that is
 active. Sessions made by the server name every model service in session.json, so any model
-service that is running works on the test's sessions too (a few seconds of media each).
-The session folders are left in place for inspection; their ids are in the log.
+service that is running works on the test's sessions too (minutes of media each, with the full
+inputs). The session directories are left in place for inspection; their ids are in the log.
 
-Checks, in order:
+The inputs (inputs/, kept out of git) are media already encoded as the app encodes it: AAC
+audio (inputs/audio.aac, 16 kHz mono AAC-LC in ADTS) and H.264 video with a keyframe every
+--chunk-seconds (inputs/video.mp4), at least two chunks long. The test replays them without
+re-encoding (client.py, audio_copy_cmd and video_copy_cmd), in real time, so what it uploads is
+the inputs themselves: it takes as long as the longer of the two.
 
-    protocol    an unknown command, a line that isn't JSON and JSON that isn't an object
-                each get {"ok": false, ...} and the connection stays open; a second client
-                is told "busy" and disconnected
-    recording   start_session replies with the session's id, an RTSP URL for it and which
-                services are up; the folder has its subfolders and session.json; MediaMTX
-                has a path for it. After publishing --seconds of audio and video and
-                stop_session: audio/audio.pcm holds about that much 16 kHz mono 16-bit
-                audio, video/video.ts is H.264 of about that length, both are marked
-                complete {"status": "ok"}, audio.mp3 and video.mp4 were exported (in the
-                background, after the reply), and the MediaMTX path is gone
-    reconnect   a publisher that drops and comes back within one session is appended to
-                the same recordings
-    replacing   start_session while a session is active ends that one first: its
-                recordings are marked complete and its MediaMTX path is removed
-    no session  stop_session with no session active fails
+The ground truth (ground_truth/, kept out of git) is what the server should make of them. Its
+files were made with the server's own ffmpeg commands (server/converters.py, AudioDecoder; and
+common/io.py, pcm_to_mp3 and ts_to_mp4; keep them the same), run in the tests image: it installs
+the same ffmpeg as the server's image, and the same command gives the same bytes. To make the
+inputs and the ground truth from any audio and video:
+
+    ffmpeg -i <audio> -vn -ac 1 -ar 16000 -c:a aac -b:a 96k -f adts inputs/audio.aac
+    cp inputs/audio.aac ground_truth/audio.aac
+    ffmpeg -loglevel error -f aac -i pipe:0 -vn -f s16le -ac 1 -ar 16000 -flush_packets 1 pipe:1 \
+        < inputs/audio.aac > ground_truth/audio.pcm
+    ffmpeg -f s16le -ac 1 -ar 16000 -i ground_truth/audio.pcm ground_truth/audio.mp3
+    ffmpeg -i <video> -map 0:v:0 -c:v libx264 -preset veryfast -tune zerolatency \
+        -pix_fmt yuv420p -bf 0 -force_key_frames 'expr:gte(t,n_forced*2)' -sc_threshold 0 \
+        -f mpegts ground_truth/video.ts
+    ffmpeg -i ground_truth/video.ts -map 0:v:0 -c:v copy ground_truth/video.mp4
+    cp ground_truth/video.mp4 inputs/video.mp4
+
+The test refuses to start if inputs/audio.aac or inputs/video.mp4 isn't the ground truth's copy,
+so ground truth made for other inputs can't be used by mistake.
+
+It checks only what needs the deployed server: its configuration, the sessions volume the
+services share, and its own ffmpeg, fed media as the app records it. The API's replies, the
+upload stores and converters and the session manager are unit tested (tests/unit/server/),
+and not again here. Checks, in order:
+
+    recording   POST /sessions replies with upload URLs at the address the client reached
+                and names the services the server is configured with, and session.json on
+                the sessions volume does too. After replaying the inputs live (the audio
+                uploaded every --upload-interval seconds, the video in MP4 chunks of
+                --chunk-seconds, each uploaded once finished), then stopping the session once
+                all of it is uploaded: by the stop's reply, the server holds all of both, and
+                both recordings are marked complete {"status": "ok"}; then, against the
+                ground truth:
+                  audio/audio.aac   is ground_truth/audio.aac, byte for byte
+                  audio/audio.pcm   is ground_truth/audio.pcm, byte for byte (the server
+                                    decoded the audio piece by piece, as it was uploaded)
+                  video/video.ts    decodes to ground_truth/video.ts's frames, every one, in
+                                    order (its bytes differ: the server remuxed each chunk to
+                                    MPEG-TS on its own, with its own timestamps)
+                  audio/audio.mp3   (exported after the stop) is ground_truth/audio.mp3, byte
+                                    for byte
+                  video/video.mp4   (exported after the stop) decodes to ground_truth/video.mp4's
+                                    frames, every one, in order: remuxed, not re-encoded (its
+                                    bytes differ, as video.ts's do)
+    unreadable  what the server's converters make of uploads they can't read: audio that
+                isn't AAC is marked failed, and an MP4 chunk that can't be read is set aside
+                in video/rejected/, the video going on with the chunks around it
+
+The recording also tests the server recovering from two crashes, unless --no-restart. Each
+time, the test kills the server's container (SIGKILL) and starts it again (docker_api.py,
+through the Docker socket docker-compose.yml mounts):
+
+    while recording     --restart-after seconds in (by default, halfway through the shorter
+                        input), the recording and its uploads going on meanwhile (they retry
+                        until the server is back). The server must say it carried on with the
+                        session (its log).
+    while exporting     as soon as the stop's reply is in, while the server exports the session
+                        in the background. The next start must say it found the export
+                        unfinished and exported the session again (its log), and leave no
+                        partial export behind. If the export had already finished when the
+                        server was killed, that check fails: recovery wasn't tested.
+
+Every check after the stop is the same as without the crashes, byte for byte and frame for
+frame: nothing lost, nothing twice.
 
 Output goes to a log file (testlog.py), with ffmpeg's; the exit code says whether every check
 passed. Only the standard library, ffmpeg and ffprobe are used.
@@ -37,83 +91,34 @@ passed. Only the standard library, ffmpeg and ffprobe are used.
 import argparse
 import json
 import shlex
-import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-import urllib.error
-import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union, cast
 
-INTEGRATION = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+INTEGRATION = HERE.parent
 sys.path.insert(0, str(INTEGRATION))
+sys.path.insert(0, str(HERE))  # client.py
 import testlog  # noqa: E402
-from harness import Checks  # noqa: E402
-from publish import publish_cmd  # noqa: E402
+from docker_api import DEFAULT_SOCKET, Docker, DockerError  # noqa: E402
+from harness import Checks, read_json, read_text  # noqa: E402
 from testlog import fail, log  # noqa: E402
+from client import AudioUploader, ServerClient, VideoUploader, audio_copy_cmd, request, video_copy_cmd  # noqa: E402
 
-AUDIO = INTEGRATION / "asr" / "inputs" / "audio.mp3"
-VIDEO = INTEGRATION / "video" / "inputs" / "video_short.mp4"
+# The media the test uploads, encoded as the app encodes it, and what the server should make of
+# it (see the module's docstring). Kept out of git (tests/.gitignore): make them, or copy them
+# in, on a new machine.
+AUDIO = HERE / "inputs" / "audio.aac"
+VIDEO = HERE / "inputs" / "video.mp4"
+GROUND_TRUTH = HERE / "ground_truth"
+EXPECTED = ("audio.aac", "audio.pcm", "audio.mp3", "video.ts", "video.mp4")
 SERVICES = ("asr_service", "llm_extraction_service", "video_service")
-SUBDIRS = ("audio", "transcript", "video", "extractions")
 SAMPLING_RATE = 16000  # the server's default SAMPLING_RATE
-# The recordings may miss up to this many seconds of each publish: the server starts ffmpeg once
-# it sees the publisher (and video starts at a keyframe), and stops it a moment after the end.
-SLACK = 2.5
-
-
-class Client:
-    """One connection to the control port: a JSON object per line each way."""
-
-    def __init__(self, host: str, port: int, timeout: float):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.reader = self.sock.makefile("rb")
-
-    def send_line(self, raw: bytes) -> Optional[dict]:
-        """Sends one raw line; returns the reply, or None if the server closed the connection."""
-        self.sock.sendall(raw + b"\n")
-        return self.reply()
-
-    def reply(self) -> Optional[dict]:
-        line = self.reader.readline()
-        return json.loads(line) if line else None
-
-    def command(self, name: str) -> dict:
-        reply = self.send_line(json.dumps({"command": name}).encode())
-        log.info("%s -> %s", name, reply)
-        if reply is None:
-            fail("the server closed the connection")
-        return reply
-
-    def close(self) -> None:
-        self.reader.close()
-        self.sock.close()
-
-
-class Media:
-    """The MediaMTX Control API, to see which paths exist. It only answers on the server's machine."""
-
-    def __init__(self, api_url: str):
-        self.api_url = api_url.rstrip("/")
-
-    def has_path(self, name: str) -> Optional[bool]:
-        """Whether MediaMTX has a path named `name`; None if its API can't be reached."""
-        try:
-            with urllib.request.urlopen(f"{self.api_url}/v3/config/paths/get/{name}", timeout=5):
-                return True
-        except urllib.error.HTTPError as exc:
-            return False if exc.code == 404 else None
-        except (urllib.error.URLError, OSError) as exc:
-            log.warning("MediaMTX API not reachable at %s: %s", self.api_url, exc)
-            return None
-
-
-def read_json(path: Path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
 
 
 def probe(path: Path) -> tuple[Optional[float], Optional[str]]:
@@ -123,237 +128,404 @@ def probe(path: Path) -> tuple[Optional[float], Optional[str]]:
          "-of", "json", str(path)],
         capture_output=True, text=True,
     )
-    info = json.loads(result.stdout or "{}") if result.returncode == 0 else {}
+    info: dict[str, Any] = json.loads(result.stdout or "{}") if result.returncode == 0 else {}
+    container: dict[str, Any] = info.get("format") or {}
     try:
-        duration = float(info.get("format", {}).get("duration"))
-    except (TypeError, ValueError):
+        duration = float(container["duration"])
+    except (KeyError, TypeError, ValueError):
         duration = None
-    streams = info.get("streams") or [{}]
-    return duration, streams[0].get("codec_name")
+    streams: list[dict[str, Any]] = info.get("streams") or [{}]
+    codec: Optional[str] = streams[0].get("codec_name")
+    return duration, codec
 
 
-def frame_rate(path: Path) -> Optional[float]:
-    """The frame rate of a file's first video stream, by ffprobe."""
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
-         "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True,
-    )
-    try:
-        num, den = (int(x) for x in result.stdout.strip().split("/"))
-        return num / den
-    except ValueError:
-        return None
-
-
-def video_seconds(path: Path, fps: float) -> tuple[Optional[float], Optional[str]]:
-    """(length in seconds, codec) of a file's first video stream: its frames over fps.
-
-    Neither ffprobe's duration nor its frame rate: each run of the server's recorder starts
-    the timestamps again, so after a reconnect the duration of video.ts spans only one run
-    and the frame rate guessed from the timestamps can come out doubled. fps is the
-    publisher's, which the recording keeps.
-    """
+def frames(path: Path) -> tuple[Optional[int], Optional[str]]:
+    """(number of frames, codec) of a file's first video stream, by ffprobe."""
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
          "-show_entries", "stream=codec_name,nb_read_packets", "-of", "json", str(path)],
         capture_output=True, text=True,
     )
-    streams = (json.loads(result.stdout or "{}") if result.returncode == 0 else {}).get("streams") or [{}]
+    info: dict[str, Any] = json.loads(result.stdout or "{}") if result.returncode == 0 else {}
+    streams: list[dict[str, Any]] = info.get("streams") or [{}]
+    codec: Optional[str] = streams[0].get("codec_name")
     try:
-        return int(streams[0]["nb_read_packets"]) / fps, streams[0].get("codec_name")
+        return int(streams[0]["nb_read_packets"]), codec
     except (KeyError, ValueError):
-        return None, streams[0].get("codec_name")
+        return None, codec
 
 
-def pcm_seconds(path: Path) -> float:
-    return path.stat().st_size / (2 * SAMPLING_RATE) if path.is_file() else 0.0
+def chunk_frames(chunks: list[Path]) -> int:
+    """How many frames the recorded chunks hold altogether."""
+    return sum(frames(chunk)[0] or 0 for chunk in chunks)
 
 
-def publish(args: argparse.Namespace, url: str, seconds: float) -> int:
-    """Publishes `seconds` of the test audio and video to url in real time; returns ffmpeg's exit code."""
-    cmd = publish_cmd(args.ffmpeg, "both", url, args.audio_file, args.video_file, seconds=seconds)
-    log.info("publishing %gs to %s: %s", seconds, url, shlex.join(cmd))
-    return subprocess.run(cmd, stderr=testlog.stream()).returncode
+def decoded_frames(ffmpeg: str, path: Path) -> Optional[list[str]]:
+    """The MD5 of each frame of `path`'s first video stream, decoded, in order (ffmpeg's framemd5);
+    None if it can't be decoded. The same frames give the same list in any container."""
+    result = subprocess.run([ffmpeg, "-loglevel", "error", "-i", str(path), "-map", "0:v:0", "-f", "framemd5", "-"],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        log.error("decoding %s failed: %s", path.name, result.stderr.strip()[-300:])
+        return None
+    return [line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines()
+            if line and not line.startswith("#")]
 
 
-def start(client: Client, args: argparse.Namespace, checks: Checks) -> tuple[str, Path, str]:
-    """start_session, checking its reply; returns the session's id, its folder and where to publish."""
-    reply = client.command("start_session")
-    if reply.get("ok") is not True or not reply.get("session_id"):
-        fail(f"could not start a session: {reply}")
+def named(path: Path) -> str:
+    """`path` as the log names it: its directory and its name (audio/audio.pcm)."""
+    return f"{path.parent.name}/{path.name}"
+
+
+def check_frames(ffmpeg: str, path: Path, truth: Path, checks: Checks) -> None:
+    """`path` decodes to the ground truth's frames (`truth`'s), every one, in order. Only the
+    frames are compared: the server builds its containers chunk by chunk, with timestamps of its
+    own, so their bytes differ from the ground truth's."""
+    expected = decoded_frames(ffmpeg, truth)
+    got = decoded_frames(ffmpeg, path) if path.is_file() else None
+    if expected is None or got is None:
+        checks.check(False, f"{named(path)} can't be compared with {named(truth)}: "
+                            f"{named(truth) if expected is None else named(path)} couldn't be decoded")
+        return
+    at = next((i for i, (a, b) in enumerate(zip(expected, got)) if a != b), None)
+    if at is None and len(got) != len(expected):
+        at = min(len(got), len(expected))
+    checks.check(at is None,
+                 f"{named(path)} decodes to {named(truth)}'s {len(expected)} frames, in order" if at is None else
+                 f"{named(path)} differs from {named(truth)} from frame {at}: "
+                 f"{len(got)} frames, expected {len(expected)}")
+
+
+def first_difference(a: bytes, b: bytes) -> Optional[int]:
+    """Where `a` and `b` first differ (the shorter one's length if it is the start of the
+    other); None if they are the same."""
+    if a == b:
+        return None
+    shorter = min(len(a), len(b))
+    return next((i for i in range(shorter) if a[i] != b[i]), shorter)
+
+
+def check_bytes(path: Path, truth: Path, checks: Checks, bytes_per_second: Optional[int] = None) -> None:
+    """`path` is the ground truth's `truth`, byte for byte. bytes_per_second (of raw audio) says
+    how far in a difference is."""
+    if not path.is_file():
+        checks.check(False, f"{named(path)} is missing")
+        return
+    got, expected = path.read_bytes(), truth.read_bytes()
+    at = first_difference(expected, got)
+    where = f" ({at / bytes_per_second:.3f}s in)" if at is not None and bytes_per_second else ""
+    checks.check(at is None, f"{named(path)} is {named(truth)}, byte for byte ({len(got)} bytes)" if at is None else
+                 f"{named(path)} differs from {named(truth)} from byte {at}{where}: "
+                 f"{len(got)} bytes, expected {len(expected)}")
+
+
+def record(cmd: list[str], what: str) -> subprocess.Popen[bytes]:
+    log.info("recording %s: %s", what, shlex.join(cmd))
+    return subprocess.Popen(cmd, stderr=testlog.stream())
+
+
+def record_audio(args: argparse.Namespace, out: Path) -> subprocess.Popen[bytes]:
+    """Starts replaying the input audio to `out` as the app records (AAC, ADTS, growing), in real time."""
+    return record(audio_copy_cmd(args.ffmpeg, args.audio_file, out), "audio")
+
+
+def record_video(args: argparse.Namespace, out_dir: Path, realtime: bool = True) -> subprocess.Popen[bytes]:
+    """Starts replaying the input video to MP4 chunks in out_dir, as the app records."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return record(video_copy_cmd(args.ffmpeg, args.video_file, out_dir, args.chunk_seconds, realtime), "video")
+
+
+def start(client: ServerClient, args: argparse.Namespace) -> tuple[str, Path, dict[str, Any]]:
+    """Starts a session; returns its id, its directory and the start's reply. Ends the test if it
+    can't be started."""
+    status, reply = client.start_session()
+    if status != 201 or not reply.get("session_id"):
+        fail(f"could not start a session: {status} {reply}")
     session_id = reply["session_id"]
-    checks.check(reply.get("streaming_url", "").startswith("rtsp://")
-                 and reply["streaming_url"].endswith(f"/{session_id}"),
-                 f"start_session gives an RTSP URL for the session: {reply.get('streaming_url')}")
+    return session_id, args.sessions_dir / session_id, reply
+
+
+def check_started(client: ServerClient, session_id: str, session_dir: Path, reply: dict[str, Any],
+                  checks: Checks) -> None:
+    """The session, as deployed: its upload URLs are at the address the client reached the
+    server at, and its reply and session.json, on the sessions volume, name the services the
+    server is configured with (STATUS_DIR). The reply's other fields are unit tested."""
+    base = f"{client.base_url}/sessions/{session_id}"
+    urls = (reply.get("audio_upload_url"), reply.get("video_upload_url"))
+    checks.check(urls == (f"{base}/audio", f"{base}/video"),
+                 f"the session's upload URLs are at the address the server was reached at: {urls}")
     services = reply.get("services")
-    checks.check(isinstance(services, dict) and set(services) == set(SERVICES)
-                 and all(isinstance(up, bool) for up in services.values()),
-                 f"start_session says which services are up: {services}")
-    return session_id, args.sessions_dir / session_id, reply.get("streaming_url", "")
+    configured = cast(dict[str, Any], services) if isinstance(services, dict) else {}
+    checks.check(set(configured) == set(SERVICES), f"the start's reply names the configured services: {services}")
+    info = read_json(session_dir / "session.json")
+    listed = cast(dict[str, Any], info).get("services") if isinstance(info, dict) else None
+    checks.check(listed == list(SERVICES), f"session.json is on the sessions volume and names them: {info}")
 
 
-def stop(client: Client, session_id: str, checks: Checks) -> None:
-    reply = client.command("stop_session")
-    checks.check(reply.get("ok") is True and reply.get("session_id") == session_id,
-                 f"stop_session stops session {session_id}")
+def stop(client: ServerClient, session_id: str, checks: Checks) -> dict[str, Any]:
+    status, reply = client.stop_session(session_id)
+    checks.check(status == 200 and reply.get("session_id") == session_id, f"session {session_id} is stopped")
+    return reply
 
 
-def wait_for_files(paths: list[Path], timeout: float) -> float:
-    """Waits until every path exists (the server exports in the background, after stop_session
-    replies, and writes each export atomically); returns the seconds it took, or -1 on timeout."""
-    start = time.monotonic()
+def wait_for_files(paths: list[Path], timeout: float, since: float) -> float:
+    """Waits until every path exists, up to `timeout` seconds after `since` (time.monotonic());
+    returns how long after `since` they were all there (by when it looked), or -1 on timeout."""
     while not all(p.exists() for p in paths):
-        if time.monotonic() - start > timeout:
+        if time.monotonic() - since > timeout:
             return -1
         time.sleep(0.1)
-    return time.monotonic() - start
+    return time.monotonic() - since
 
 
 def check_marked(session_dir: Path, checks: Checks) -> None:
-    for name in ("audio/audio.pcm", "video/video.ts"):
-        marker = read_json(session_dir / f"{name}.done")
-        checks.check(marker == {"status": "ok"}, f"{name} is marked complete: {marker}")
+    """Both recordings are marked complete {"status": "ok"}, already: the server writes the
+    markers once its converters have finished each recording, before it replies to the stop.
+    "ok" means the server's ffmpeg converted the real media."""
+    markers = [session_dir / f"{name}.done" for name in ("audio/audio.pcm", "video/video.ts")]
+    for marker in markers:
+        status = read_json(marker)
+        checks.check(status == {"status": "ok"}, f"{marker.name[:-5]} is marked complete: {status}")
 
 
-def check_protocol(args: argparse.Namespace, client: Client, checks: Checks) -> None:
-    log.info("--- protocol")
-    reply = client.command("no_such_command")
-    checks.check(reply.get("ok") is False and set(reply.get("commands") or {}) == {"start_session", "stop_session"},
-                 "an unknown command gets an error listing the commands")
-    reply = client.send_line(b"{not json")
-    checks.check(reply is not None and reply.get("ok") is False, f"a line that isn't JSON gets an error: {reply}")
-    reply = client.send_line(b"[1, 2]")
-    checks.check(reply is not None and reply.get("ok") is False, f"JSON that isn't an object gets an error: {reply}")
-
-    second = Client(args.host, args.port, args.timeout)
+def restart_server(args: argparse.Namespace, recording: Callable[[], bool], result: list[tuple[bool, str]]) -> None:
+    """Kills the server's container as a crash would (SIGKILL) --restart-after seconds into the
+    recording, and starts it again, the recording and its uploads going on meanwhile (the
+    uploaders retry until it is back). Puts (ok, message) in `result`."""
+    time.sleep(args.restart_after)
+    if not recording():
+        result.append((False, f"the recording had ended before the server was to be killed: use a smaller "
+                              f"--restart-after than {args.restart_after:g}"))
+        return
+    log.info("killing the server (container %s), then starting it again", args.server_container[:12])
     try:
-        busy = second.reply()
-        closed = second.reply() is None
-    finally:
-        second.close()
-    checks.check(busy is not None and busy.get("ok") is False and "busy" in busy.get("error", ""),
-                 f"a second client is told the server is busy: {busy}")
-    checks.check(closed, "and is disconnected")
-    reply = client.command("no_such_command")
-    checks.check(reply.get("ok") is False, "the first client's connection still works")
+        Docker(args.docker_socket).kill_and_start(args.server_container)
+    except DockerError as exc:
+        result.append((False, f"couldn't restart the server: {exc}"))
+        return
+    log.info("the server is running again")
+    result.append((True, f"the server was killed {args.restart_after:g}s into the recording and started again"))
 
 
-def check_recording(args: argparse.Namespace, client: Client, media: Media, checks: Checks) -> None:
-    log.info("--- recording")
-    session_id, session_dir, url = start(client, args, checks)
+def logged(args: argparse.Namespace, text: str) -> Optional[str]:
+    """The line of the server's log that holds `text`, without its timestamp and level; None if
+    there is none. The server writes its log anew at each start, so this is the running server's."""
+    line = next((line for line in read_text(args.server_log).splitlines() if text in line), None)
+    return line.split("] ", 1)[-1] if line else None
+
+
+def check_resumed(args: argparse.Namespace, session_id: str, checks: Checks) -> None:
+    """The server, started again, carried on with the session (server/sessions.py, resumable)."""
+    line = logged(args, f"session {session_id} was being recorded when the server stopped")
+    checks.check(line is not None, f"the server carried on with the session: {line}"
+                 if line else f"the server's log ({args.server_log}) doesn't say it carried on with the session")
+
+
+def wait_for_server(client: ServerClient, timeout: float) -> bool:
+    """Waits until the server answers, up to `timeout` seconds; True if it does."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            request("GET", client.base_url, timeout=5)
+            return True
+        except OSError:
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.5)
+
+
+def crash_while_exporting(args: argparse.Namespace, client: ServerClient, checks: Checks) -> None:
+    """Kills the server's container as a crash would (SIGKILL) as soon as the stop's reply is
+    in, while it exports the session in the background, and starts it again; waits until it
+    answers. The next start must export what the killed one didn't (check_export_recovered)."""
+    log.info("killing the server (container %s) while it exports, then starting it again",
+             args.server_container[:12])
+    try:
+        Docker(args.docker_socket).kill_and_start(args.server_container)
+    except DockerError as exc:
+        checks.check(False, f"couldn't restart the server after the stop: {exc}")
+        return
+    checks.check(wait_for_server(client, args.timeout),
+                 "the server was killed as soon as the stop's reply was in, and is back")
+
+
+def check_export_recovered(args: argparse.Namespace, session_id: str, session_dir: Path, checks: Checks) -> None:
+    """Once the exports are there: the server, started again after crash_while_exporting, found
+    the session's export unfinished and exported it again (server/sessions.py, unexported), and
+    no partial export is left (common/io.py writes each to <stem>.tmp<suffix> first)."""
+    line = logged(args, f"session {session_id} was not exported by a previous run")
+    checks.check(line is not None, f"the server exported the session again after the crash: {line}" if line else
+                 f"the server's log ({args.server_log}) doesn't say it exported the session again: it had "
+                 "exported it before it was killed, so recovering an export wasn't tested")
+    partial = [named(path) for path in (session_dir / "audio" / "audio.tmp.mp3", session_dir / "video" / "video.tmp.mp4")
+               if path.exists()]
+    checks.check(not partial, f"no partial export is left behind {partial or ''}")
+
+
+def check_recording(args: argparse.Namespace, client: ServerClient, checks: Checks) -> None:
+    log.info("--- recording checks")
+    session_id, session_dir, reply = start(client, args)
     log.info("session %s at %s", session_id, session_dir)
-    info = read_json(session_dir / "session.json")
-    checks.check(isinstance(info, dict) and info.get("id") == session_id and bool(info.get("created"))
-                 and info.get("services") == list(SERVICES),
-                 f"session.json names the session and its services: {info}")
-    checks.check(all((session_dir / sub).is_dir() for sub in SUBDIRS), f"the folder has {', '.join(SUBDIRS)}")
-    checks.check(media.has_path(session_id) is True, "MediaMTX has a path for the session")
+    check_started(client, session_id, session_dir, reply, checks)
 
-    code = publish(args, url, args.seconds)
-    checks.check(code == 0, f"the publisher ran to the end (exit code {code})")
-    time.sleep(args.linger)
+    aac, chunks_dir = args.work_dir / f"{session_id}.aac", args.work_dir / f"{session_id}-video"
+    audio_recorder, video_recorder = record_audio(args, aac), record_video(args, chunks_dir)
+    audio = AudioUploader(reply["audio_upload_url"], aac, max_bytes=reply["max_audio_bytes"])
+    video = VideoUploader(reply["video_upload_url"], chunks_dir)
+    errors: list[str] = []
+
+    def follow(uploader: Union[AudioUploader, VideoUploader], recorder: subprocess.Popen[bytes]) -> None:
+        try:
+            uploader.follow(lambda: recorder.poll() is None, args.upload_interval)
+        except Exception as exc:
+            errors.append(f"{type(uploader).__name__}: {exc}")
+
+    threads = [threading.Thread(target=follow, args=(audio, audio_recorder)),
+               threading.Thread(target=follow, args=(video, video_recorder))]
+    restarted: list[tuple[bool, str]] = []
+    if args.restart:
+        recording = lambda: audio_recorder.poll() is None or video_recorder.poll() is None  # noqa: E731
+        threads.append(threading.Thread(target=restart_server, daemon=True, args=(args, recording, restarted)))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if args.restart:
+        if checks.check(*(restarted[0] if restarted else (False, "the server wasn't restarted"))):
+            check_resumed(args, session_id, checks)
+    checks.check(not errors and audio_recorder.returncode == video_recorder.returncode == 0,
+                 f"the recordings and their uploads ran to the end {errors or ''}")
+
+    size, chunks = aac.stat().st_size, video.finished()
+    reply = stop(client, session_id, checks)
+    if args.restart:
+        crash_while_exporting(args, client, checks)
+    exporting = time.monotonic()  # since the stop's reply, or since the server is back
+    checks.check(reply.get("audio_received") == size and reply.get("video_received") == len(chunks),
+                 f"the stop says the server holds all {size} bytes of audio and {len(chunks)} video chunks: {reply}")
+
+    check_marked(session_dir, checks)
+    truth, audio_dir, video_dir = args.ground_truth, session_dir / "audio", session_dir / "video"
+    check_bytes(audio_dir / "audio.aac", truth / "audio.aac", checks)
+    check_bytes(audio_dir / "audio.pcm", truth / "audio.pcm", checks, bytes_per_second=2 * SAMPLING_RATE)
+    check_frames(args.ffmpeg, video_dir / "video.ts", truth / "video.ts", checks)
+
+    waited = wait_for_files([audio_dir / "audio.mp3", video_dir / "video.mp4"], args.timeout, exporting)
+    since = "the server was back" if args.restart else "the stop's reply"
+    checks.check(waited >= 0, f"the recordings were exported in the background, by {waited:.1f}s after {since}"
+                 if waited >= 0 else f"the recordings weren't exported within {args.timeout:g}s of {since}")
+    if args.restart:
+        check_export_recovered(args, session_id, session_dir, checks)
+    check_bytes(audio_dir / "audio.mp3", truth / "audio.mp3", checks)
+    check_frames(args.ffmpeg, video_dir / "video.mp4", truth / "video.mp4", checks)
+
+
+def check_unreadable(args: argparse.Namespace, client: ServerClient, checks: Checks) -> None:
+    """What the server's own converters (its ffmpeg) make of uploads they can't read: audio that
+    isn't AAC, and an MP4 chunk that isn't one, between two real chunks. How the upload
+    protocol refuses requests is unit tested (tests/unit/server/test_api.py)."""
+    log.info("--- unreadable checks")
+    session_id, session_dir, reply = start(client, args)
+    chunks_dir = args.work_dir / f"{session_id}-video"
+    if record_video(args, chunks_dir, realtime=False).wait() != 0:
+        fail("could not record the video")
+    audio = AudioUploader(reply["audio_upload_url"], args.work_dir / "unused.aac")
+    video = VideoUploader(reply["video_upload_url"], chunks_dir)
+    chunks = video.finished()
+    codes = [audio.put(0, b"\xff" * 100)[0],  # filler bytes, not AAC
+             video.put(0, chunks[0].read_bytes())[0],
+             video.put(1, b"not an mp4")[0],
+             video.put(2, chunks[1].read_bytes())[0]]
+    checks.check(codes == [200] * 4, f"the uploads are stored, readable or not: {codes}")
     stop(client, session_id, checks)
 
-    audio = session_dir / "audio" / "audio.pcm"
-    seconds = pcm_seconds(audio)
-    checks.check(args.seconds - SLACK <= seconds <= args.seconds + 0.5,
-                 f"audio.pcm holds {seconds:.2f}s of 16 kHz mono audio, about the {args.seconds:g}s published")
-    duration, codec = video_seconds(session_dir / "video" / "video.ts", args.fps)
-    checks.check(codec == "h264" and duration is not None and args.seconds - SLACK <= duration <= args.seconds + 0.5,
-                 f"video.ts is {codec}, {duration}s of frames, about the {args.seconds:g}s published")
-    check_marked(session_dir, checks)
-    waited = wait_for_files([session_dir / "audio" / "audio.mp3", session_dir / "video" / "video.mp4"], args.timeout)
-    checks.check(waited >= 0, f"the recordings were exported in the background, {waited:.1f}s after stop_session replied"
-                 if waited >= 0 else f"the recordings weren't exported within {args.timeout:g}s")
-    mp3, _ = probe(session_dir / "audio" / "audio.mp3")
-    checks.check(mp3 is not None and abs(mp3 - seconds) < 0.5, f"audio.mp3 was exported ({mp3}s)")
-    mp4, codec = probe(session_dir / "video" / "video.mp4")
-    checks.check(mp4 is not None and codec == "h264" and duration is not None and abs(mp4 - duration) < 0.5,
-                 f"video.mp4 was exported ({mp4}s, {codec})")
-    checks.check(media.has_path(session_id) is False, "the MediaMTX path is removed")
-
-
-def check_reconnect(args: argparse.Namespace, client: Client, checks: Checks) -> None:
-    log.info("--- reconnect")
-    session_id, session_dir, url = start(client, args, checks)
-    audio = session_dir / "audio" / "audio.pcm"
-    publish(args, url, args.seconds)
-    time.sleep(args.linger)
-    first = pcm_seconds(audio)
-    publish(args, url, args.seconds)  # the publisher comes back
-    time.sleep(args.linger)
-    stop(client, session_id, checks)
-    total = pcm_seconds(audio)
-    checks.check(first >= args.seconds - SLACK and total >= first + args.seconds - SLACK,
-                 f"the second publish is appended to audio.pcm ({first:.2f}s, then {total:.2f}s)")
-    duration, _ = video_seconds(session_dir / "video" / "video.ts", args.fps)
-    checks.check(duration is not None and duration >= 2 * (args.seconds - SLACK),
-                 f"and to video.ts ({duration}s of frames)")
-    check_marked(session_dir, checks)
-
-
-def check_replacing(args: argparse.Namespace, client: Client, media: Media, checks: Checks) -> None:
-    log.info("--- replacing")
-    first_id, first_dir, _ = start(client, args, checks)
-    second_id, second_dir, _ = start(client, args, checks)  # without stopping the first
-    checks.check(second_id != first_id, "start_session while a session is active starts a new one")
-    log.info("the first session, %s, should be ended:", first_id)
-    check_marked(first_dir, checks)
-    checks.check(media.has_path(first_id) is False, "its MediaMTX path is removed")
-    checks.check(media.has_path(second_id) is True, "the new session has its path")
-    stop(client, second_id, checks)
-    check_marked(second_dir, checks)
+    audio_status = read_json(session_dir / "audio" / "audio.pcm.done")
+    checks.check(audio_status == {"status": "failed"},
+                 f"the audio, which wasn't AAC, is marked failed: {audio_status}")
+    video_status = read_json(session_dir / "video" / "video.ts.done")
+    checks.check(video_status == {"status": "ok"}, f"the video is marked complete all the same: {video_status}")
+    checks.check((session_dir / "video" / "rejected" / "000001.mp4").is_file(),
+                 "the unreadable chunk was set aside in video/rejected/")
+    checks.check(not (session_dir / "video" / "chunks").exists(), "every other chunk was remuxed and deleted")
+    count, _ = frames(session_dir / "video" / "video.ts")
+    expected = chunk_frames(chunks[:2])
+    checks.check(count == expected, f"video.ts holds the two readable chunks' {expected} frames ({count})")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="127.0.0.1", help="server address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8000, help="server control port (default: 8000)")
-    parser.add_argument("--media-api", default="http://127.0.0.1:9997",
-                        help="MediaMTX Control API, which only answers locally (default: http://127.0.0.1:9997)")
+    parser.add_argument("--port", type=int, default=8000, help="server port (default: 8000)")
     parser.add_argument("--sessions-dir", type=Path, default=Path("/sessions"),
-                        help="the server's sessions folder, as seen here (default: /sessions)")
-    parser.add_argument("--audio-file", type=Path, default=AUDIO, help=f"audio to publish (default: {AUDIO})")
+                        help="the server's sessions directory, as seen here (default: /sessions)")
+    parser.add_argument("--audio-file", type=Path, default=AUDIO,
+                        help=f"AAC (ADTS) to upload, as the app records (default: {AUDIO})")
     parser.add_argument("--video-file", type=Path, default=VIDEO,
-                        help=f"video to publish, looped as needed (default: {VIDEO})")
-    parser.add_argument("--seconds", type=float, default=6.0, help="seconds each publish lasts (default: 6)")
-    parser.add_argument("--linger", type=float, default=2.0,
-                        help="seconds to wait after a publish, so the server records the last of it (default: 2)")
+                        help=f"H.264 video to upload in chunks, with a keyframe every --chunk-seconds (default: {VIDEO})")
+    parser.add_argument("--ground-truth", type=Path, default=GROUND_TRUTH,
+                        help=f"what the server should make of the inputs: {', '.join(EXPECTED)} "
+                             f"(default: {GROUND_TRUTH})")
+    parser.add_argument("--upload-interval", type=float, default=2.0,
+                        help="seconds between uploads while recording (default: 2)")
+    parser.add_argument("--chunk-seconds", type=float, default=2.0,
+                        help="seconds of video in each MP4 chunk: the input's keyframe interval (default: 2)")
     parser.add_argument("--timeout", type=float, default=60.0,
-                        help="seconds to wait for a reply, stop_session's export included (default: 60)")
-    parser.add_argument("--ffmpeg", default="ffmpeg", help="ffmpeg binary to publish with (default: ffmpeg)")
+                        help="seconds to wait for a reply, and for the exports (default: 60)")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="ffmpeg binary to record with (default: ffmpeg)")
+    parser.add_argument("--restart-after", type=float, metavar="SECONDS",
+                        help="when to crash the server while recording: this many seconds in (default: "
+                             "halfway through the shorter input)")
+    parser.add_argument("--no-restart", action="store_true",
+                        help="don't crash the server: no kill while recording, nor while exporting")
+    parser.add_argument("--docker-socket", default=DEFAULT_SOCKET,
+                        help=f"the Docker socket, to crash the server (default: {DEFAULT_SOCKET})")
+    parser.add_argument("--server-log", type=Path, default=Path("/logs/server.log"),
+                        help="the server's log, which says how it recovered (default: /logs/server.log)")
     testlog.add_args(parser)
     args = parser.parse_args()
-    if args.seconds <= SLACK:
-        parser.error(f"--seconds must be more than {SLACK:g}")
     testlog.setup("server", args.test_log_dir)
-    for path in (args.audio_file, args.video_file):
+    durations: list[Optional[float]] = []
+    for path, codec in ((args.audio_file, "aac"), (args.video_file, "h264")):
         if not path.is_file():
-            fail(f"no such file: {path}")
+            fail(f"no such file: {path} (see this test's docstring to make it)")
+        duration, found = probe(path)
+        if found != codec:
+            fail(f"{path} is {found}, not {codec}: the inputs are media already encoded as the app does")
+        if path == args.video_file and (duration or 0) < 2 * args.chunk_seconds:
+            fail(f"{path} is {duration}s long: check_unreadable needs two chunks of --chunk-seconds")
+        durations.append(duration)
+    for name in EXPECTED:
+        if not (args.ground_truth / name).is_file():
+            fail(f"no such file: {args.ground_truth / name} (see this test's docstring to make it)")
+    for path, name in ((args.audio_file, "audio.aac"), (args.video_file, "video.mp4")):
+        if path.read_bytes() != (args.ground_truth / name).read_bytes():
+            fail(f"{path} isn't {args.ground_truth / name}: the ground truth is for other inputs")
     if not args.sessions_dir.is_dir():
-        fail(f"no such folder: {args.sessions_dir}")
-    args.fps = frame_rate(args.video_file)
-    if not args.fps:
-        fail(f"could not read the frame rate of {args.video_file}")
+        fail(f"no such directory: {args.sessions_dir}")
+    args.restart = not args.no_restart
+    if args.restart:
+        if args.restart_after is None:
+            if None in durations:
+                fail("the inputs' durations are unknown: give --restart-after, or --no-restart")
+            args.restart_after = round(min(cast(list[float], durations)) / 2)
+        try:
+            args.server_container = Docker(args.docker_socket).compose_container("server")
+        except DockerError as exc:
+            fail(f"crashing the server needs its container, through the Docker socket: {exc} (--no-restart not to)")
 
     checks = Checks()
-    media = Media(args.media_api)
+    work_dir = tempfile.TemporaryDirectory(prefix="server_test-")  # the recordings, as the app keeps them
+    args.work_dir = Path(work_dir.name)
+    client = ServerClient(f"http://{args.host}:{args.port}", args.timeout)
     try:
-        client = Client(args.host, args.port, args.timeout)
+        request("GET", client.base_url, timeout=args.timeout)
     except OSError as exc:
-        fail(f"could not reach the server at {args.host}:{args.port}: {exc}")
+        fail(f"could not reach the server at {client.base_url}: {exc}")
     try:
-        check_protocol(args, client, checks)
-        check_recording(args, client, media, checks)
-        check_reconnect(args, client, checks)
-        check_replacing(args, client, media, checks)
-        log.info("--- no session")
-        reply = client.command("stop_session")  # every session of this test has been stopped
-        checks.check(reply.get("ok") is False and "no active session" in reply.get("error", ""),
-                     "stop_session without an active session fails")
+        check_recording(args, client, checks)
+        check_unreadable(args, client, checks)
     finally:
-        client.close()
+        work_dir.cleanup()
 
     if checks.failed:
         fail(f"{checks.failed} check(s) failed")

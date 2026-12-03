@@ -1,6 +1,6 @@
 import queue
 import threading
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
@@ -18,7 +18,7 @@ class _FragmentStreamer:
     the last take().
     """
 
-    def __init__(self, tokenizer, position):
+    def __init__(self, tokenizer: Any, position: Callable[[], float]) -> None:
         self._tokenizer = tokenizer
         self._position = position
         self._lock = threading.Lock()
@@ -29,7 +29,8 @@ class _FragmentStreamer:
 
     def _emit(self, final: bool) -> None:
         # group_tokens=False: unlike CTC, RNN-T emits a repeated token ("s", "s") for each repeat.
-        decode = lambda ids: self._tokenizer.decode(ids, skip_special_tokens=True, group_tokens=False)
+        decode: Callable[[list[int]], str] = lambda ids: self._tokenizer.decode(
+            ids, skip_special_tokens=True, group_tokens=False)
         prefix_text = decode(self._ids[self._prefix_offset : self._read_offset])
         new_text = decode(self._ids[self._prefix_offset :])
         # A trailing replacement char is a UTF-8 sequence still split across tokens.
@@ -39,7 +40,7 @@ class _FragmentStreamer:
             self._prefix_offset = self._read_offset
             self._read_offset = len(self._ids)
 
-    def put(self, value) -> None:
+    def put(self, value: Any) -> None:
         self._ids.extend(value.reshape(-1).tolist())
         self._emit(final=False)
 
@@ -63,7 +64,7 @@ class _TokenTimedStreamer(_FragmentStreamer):
     as the processor's decode(durations=...) has it.
     """
 
-    def __init__(self, tokenizer, blank_id: int, frame_seconds: float, max_symbols_per_step: int):
+    def __init__(self, tokenizer: Any, blank_id: int, frame_seconds: float, max_symbols_per_step: int) -> None:
         super().__init__(tokenizer, lambda: self._times[self._read_offset])
         self._blank_id = blank_id
         self._frame_seconds = frame_seconds
@@ -73,7 +74,7 @@ class _TokenTimedStreamer(_FragmentStreamer):
         self._symbols = 0  # tokens decoded on it so far
         self._started = False  # whether the start token was put
 
-    def put(self, value) -> None:
+    def put(self, value: Any) -> None:
         tokens = value.reshape(-1).tolist()
         if not self._started:
             self._started = True  # the decoder's start token, not a decoding step
@@ -101,7 +102,7 @@ class _ChunkedGenerate:
     token of the decoding step that asked comes out once the next chunk is fed, or at end().
     """
 
-    def __init__(self, model, inputs: dict):
+    def __init__(self, model: Any, inputs: dict) -> None:
         self._chunks: queue.Queue = queue.Queue()
         self._changed = threading.Condition()
         self._requested = 0  # chunks generate() has asked for
@@ -113,7 +114,7 @@ class _ChunkedGenerate:
             name="asr-generate", daemon=True,
         )
 
-    def _features(self):
+    def _features(self) -> Iterator[Any]:
         while True:
             with self._changed:
                 self._requested += 1
@@ -123,7 +124,7 @@ class _ChunkedGenerate:
                 return
             yield chunk
 
-    def _run(self, model, kwargs: dict) -> None:
+    def _run(self, model: Any, kwargs: dict) -> None:
         try:
             model.generate(**kwargs)
         except BaseException as exc:  # handed to the caller of feed() / end()
@@ -137,7 +138,7 @@ class _ChunkedGenerate:
         if self._error is not None:
             raise RuntimeError("the ASR model's generate() failed") from self._error
 
-    def feed(self, chunk) -> None:
+    def feed(self, chunk: Any) -> None:
         """Hands generate() the next chunk and waits until it is decoded."""
         self._chunks.put(chunk)
         self._fed += 1
@@ -207,7 +208,7 @@ class Nemotron(StreamingModel, metaclass=SingletonMeta):
         diarization_model_id: str = "nvidia/Nemotron-3-Diarization",
         diarization_mode: str = "low_latency",
         speaker_threshold: float = 0.5,
-    ):
+    ) -> None:
         # Heavy imports are deferred so importing this module stays cheap.
         from transformers import AutoModelForAudioFrameClassification, AutoModelForRNNT, AutoProcessor
 
@@ -219,7 +220,8 @@ class Nemotron(StreamingModel, metaclass=SingletonMeta):
         self._processor = AutoProcessor.from_pretrained(model_id)
         self._model = AutoModelForRNNT.from_pretrained(model_id).to(device)
         self._processor.set_num_lookahead_tokens(num_lookahead_tokens)
-        self._diar_processor = self._diarizer = None
+        self._diar_processor: Any = None  # with diarize
+        self._diarizer: Any = None
         if diarize:
             self._diar_processor = AutoProcessor.from_pretrained(diarization_model_id)
             self._diar_processor.set_streaming_mode(diarization_mode)
@@ -312,6 +314,7 @@ class Nemotron(StreamingModel, metaclass=SingletonMeta):
                 generate.end(timeout=self._end_timeout)
         else:
             self._feed(samples, begin, end)
+        assert self._streamer is not None  # made by start()
         outputs = {"fragments": self._streamer.take(), "seconds": self._audio_end / self.sampling_rate}
         if self.diarize:
             outputs["turns"] = self._diarize(samples, begin, final)
@@ -345,6 +348,7 @@ class Nemotron(StreamingModel, metaclass=SingletonMeta):
             self._generate = _ChunkedGenerate(self._model, {**features, "streamer": self._streamer})
             self._generate.feed(features["input_features"][:, : processor.num_mel_frames_first_audio_chunk, :])
         else:
+            assert self._generate is not None  # started by the first chunk
             self._generate.feed(features["input_features"])
         self._chunks_idx += 1
 
@@ -402,7 +406,7 @@ class Nemotron(StreamingModel, metaclass=SingletonMeta):
             end = (self._audio_start + len(self._audio)) / self.sampling_rate
         return self._turns(probabilities, self.speaker_threshold, offset, frame_seconds, end)
 
-    def _diar_forward(self, inputs) -> np.ndarray:
+    def _diar_forward(self, inputs: Any) -> np.ndarray:
         """The diarizer's speaker probabilities for a chunk's processor outputs, (frames, speakers)."""
         import torch
 
@@ -438,7 +442,7 @@ class Nemotron(StreamingModel, metaclass=SingletonMeta):
     @staticmethod
     def _merge_turns(turns: list[dict]) -> list[dict]:
         """Joins consecutive turns of the same speaker."""
-        merged = []
+        merged: list[dict] = []
         for turn in turns:
             if merged and merged[-1]["speaker"] == turn["speaker"] and merged[-1]["end"] == turn["start"]:
                 merged[-1]["end"] = turn["end"]

@@ -29,7 +29,7 @@ def normalize(text: Optional[str]) -> str:
 def word_tokens(words: list[dict]) -> list[tuple[str, int]]:
     """The normalized tokens of timed words ({"word", "start", "end"}), each with the index of the
     word it came from ("BP's" gives two tokens, "bp" and "s"); the input of quote_time()."""
-    tokens = []
+    tokens: list[tuple[str, int]] = []
     for i, w in enumerate(words):
         tokens.extend((t, i) for t in normalize(w.get("word")).split())
     return tokens

@@ -46,7 +46,8 @@ class FrameReader:
         reader.close()           # stops the decoder; safe to call more than once
 
     frame is an HxWx3 uint8 RGB array, seconds its position in the video (its index over
-    the stream's frame rate).
+    the stream's frame rate). With skip, the first skip frames are decoded but not handed
+    out: read() starts with frame skip (from 0).
 
     read() first waits for the file to have a readable video stream: until then it returns
     None, probing the file (ffprobe) at most every probe_interval seconds, and raises
@@ -61,7 +62,8 @@ class FrameReader:
     marked complete without a readable video stream.
     """
 
-    def __init__(self, path: Union[str, Path], probe_timeout: float = 60.0, probe_interval: float = 0.5, feed_interval: float = 0.05, queue_size: int = 8):
+    def __init__(self, path: Union[str, Path], probe_timeout: float = 60.0, probe_interval: float = 0.5,
+                 feed_interval: float = 0.05, queue_size: int = 8, skip: int = 0):
         self.path = Path(path)
         self.done_path = done_marker(self.path)
         self.width: Optional[int] = None
@@ -71,7 +73,8 @@ class FrameReader:
         self._probe_timeout = probe_timeout
         self._probe_interval = probe_interval
         self._feed_interval = feed_interval  # seconds between checks for new bytes
-        self._num_read = 0  # frames read
+        self._num_read = 0  # frames read (or skipped)
+        self._skip = skip  # frames to skip at the start
         self._first_seen: Optional[float] = None  # when the file was first seen to exist
         self._last_probe: Optional[float] = None
         # Bounded: backpressures the feeder and ffmpeg if inference is slower than the video.
@@ -79,7 +82,7 @@ class FrameReader:
         self._ended: Optional[str] = None  # why the video finished, once it has
         self._stop = threading.Event()  # set by close(): the feeder stops
         self._fed_all = threading.Event()  # set by the feeder once it has fed the complete file
-        self._decoder: Optional[subprocess.Popen] = None
+        self._decoder: Optional[subprocess.Popen[bytes]] = None
         self._feeder_thread: Optional[threading.Thread] = None
         self._reader_thread: Optional[threading.Thread] = None
 
@@ -94,15 +97,20 @@ class FrameReader:
             raise EOFError(self._ended)
         if not self.opened and not self._open():
             return None
-        try:
-            buf = self._frames.get_nowait()
-        except queue.Empty:
-            return None
-        if buf is None:
-            # The feeder closed ffmpeg's input after the last byte, or the decoder failed.
-            complete = self._fed_all.is_set()
-            self._ended = f"{self.path} is complete" if complete else f"the decoding of {self.path} stopped"
-            raise EOFError(self._ended)
+        while True:
+            try:
+                buf = self._frames.get_nowait()
+            except queue.Empty:
+                return None
+            if buf is None:
+                # The feeder closed ffmpeg's input after the last byte, or the decoder failed.
+                complete = self._fed_all.is_set()
+                self._ended = f"{self.path} is complete" if complete else f"the decoding of {self.path} stopped"
+                raise EOFError(self._ended)
+            if self._num_read >= self._skip:
+                break
+            self._num_read += 1
+        assert self.fps is not None and self.width is not None and self.height is not None  # set once opened
         seconds = self._num_read / self.fps
         self._num_read += 1
         return {"frame": np.frombuffer(buf, np.uint8).reshape(self.height, self.width, 3), "seconds": seconds}
@@ -110,22 +118,24 @@ class FrameReader:
     def close(self) -> None:
         """Stops the decoder and its threads. The frames not read yet are dropped."""
         self._stop.set()
-        if self._decoder is None:
+        decoder, feeder_thread, reader_thread = self._decoder, self._feeder_thread, self._reader_thread
+        if decoder is None:
             return
-        self._decoder.kill()
-        self._feeder_thread.join(timeout=5)  # its next write fails, or its wait ends
+        assert feeder_thread is not None and reader_thread is not None and decoder.stdout is not None
+        decoder.kill()
+        feeder_thread.join(timeout=5)  # its next write fails, or its wait ends
         # Keep the queue empty so the reader thread, maybe blocked on put(), can finish:
         # once the decoder is dead it makes at most two more puts (a pending frame, then None).
         deadline = time.monotonic() + 5
-        while self._reader_thread.is_alive() and time.monotonic() < deadline:
+        while reader_thread.is_alive() and time.monotonic() < deadline:
             while True:
                 try:
                     self._frames.get_nowait()
                 except queue.Empty:
                     break
-            self._reader_thread.join(timeout=0.05)
-        self._decoder.wait()
-        self._decoder.stdout.close()
+            reader_thread.join(timeout=0.05)
+        decoder.wait()
+        decoder.stdout.close()
         self._decoder = self._feeder_thread = self._reader_thread = None
 
     def _open(self) -> bool:
@@ -152,6 +162,7 @@ class FrameReader:
         return True
 
     def _start_decoder(self) -> None:
+        assert self.width is not None and self.height is not None  # set by _open()
         frame_bytes = self.width * self.height * 3
         # While the file grows, its end is not the stream's, so ffmpeg's defaults would hold back
         # frames: it buffers ~5 MB / 5 s to analyse the stream before decoding (a short recording
@@ -167,6 +178,8 @@ class FrameReader:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         )
         decoder, frames, stop, fed_all = self._decoder, self._frames, self._stop, self._fed_all
+        stdin, stdout = decoder.stdin, decoder.stdout
+        assert stdin is not None and stdout is not None  # pipes
         path, done_path, feed_interval = self.path, self.done_path, self._feed_interval
 
         def feeder() -> None:
@@ -177,8 +190,8 @@ class FrameReader:
                         complete = done_path.exists()  # before reading, so the last bytes are read
                         chunk = f.read(1 << 16)
                         if chunk:
-                            decoder.stdin.write(chunk)
-                            decoder.stdin.flush()
+                            stdin.write(chunk)
+                            stdin.flush()
                         elif complete:
                             fed_all.set()
                             break
@@ -188,13 +201,13 @@ class FrameReader:
                 pass  # the decoder was killed (close())
             finally:
                 try:
-                    decoder.stdin.close()
+                    stdin.close()
                 except OSError:
                     pass
 
         def reader() -> None:
             while True:
-                buf = decoder.stdout.read(frame_bytes)
+                buf = stdout.read(frame_bytes)
                 if len(buf) < frame_bytes:
                     break
                 frames.put(buf)

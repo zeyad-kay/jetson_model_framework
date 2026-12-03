@@ -2,38 +2,39 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from common.config import env_getter, parse_bool, parse_list, shared_paths, status_path
+from common.config import env_getter, parse_bool, shared_paths, status_path
 
 
 @dataclass(frozen=True)
 class Config:
-    command_host: str = "0.0.0.0"
-    command_port: int = 8000
+    # Where the HTTP API the client uses (server/api.py) listens.
+    host: str = "0.0.0.0"
+    port: int = 8000
+    # The most bytes one audio upload, and one video chunk, may hold.
+    upload_max_audio_bytes: int = 2 * 1024 * 1024
+    upload_max_video_bytes: int = 128 * 1024 * 1024
     # Heartbeat files of the services that work on every session (the file stem is the name).
     services: tuple[str, ...] = (
         "/run/status/asr_service.json",
         "/run/status/llm_extraction_service.json",
         "/run/status/video_service.json",
     )
-    # Root of the shared volume that holds one folder per session.
+    # Root of the shared volume that holds one directory per session.
     sessions_dir: str = "./sessions"
     # Check the services' heartbeats in the background, logging when one goes up or down.
     monitor: bool = True
     # Audio sample rate (Hz) of the recorded PCM; must match the ASR service's sampling rate.
     sampling_rate: int = 16000
+    # When the server starts after dying while recording a session, it carries on with it if its
+    # recordings changed within this many seconds; 0: never (it is marked aborted). At most
+    # SESSION_ABANDON_TIMEOUT, after which the services have given up on the session.
+    resume_window: float = 1800.0
     # Seconds between heartbeat checks.
     monitor_interval: float = 20.0
     # A service whose heartbeat is older than this many seconds counts as down.
     status_timeout: float = 15.0
     log_level: str = "INFO"
     log_file: Optional[str] = "server.log"
-    # MediaMTX Control API (localhost only).
-    media_api_url: str = "http://127.0.0.1:9997"
-    # Where ffmpeg reads the published streams from (<url>/<session_id>).
-    media_rtsp_url: str = "rtsp://127.0.0.1:8554"
-    # The MediaMTX binary (the Dockerfile extracts it to /app/mediamtx) and the config it runs with.
-    media_binary: str = "mediamtx/mediamtx"
-    media_config: str = str(Path(__file__).resolve().parent / "mediamtx.yml")
 
     @classmethod
     def load(cls, env_file: Optional[Union[str, Path]] = None) -> "Config":
@@ -54,14 +55,13 @@ class Config:
         return cls(
             **shared_paths(get, "server", defaults),
             services=services,
-            command_host=get("SERVER_COMMAND_HOST", str, defaults.command_host),
-            command_port=get("SERVER_COMMAND_PORT", int, defaults.command_port),
+            host=get("SERVER_HOST", str, defaults.host),
+            port=get("SERVER_PORT", int, defaults.port),
+            upload_max_audio_bytes=get("SERVER_UPLOAD_MAX_AUDIO_BYTES", int, defaults.upload_max_audio_bytes),
+            upload_max_video_bytes=get("SERVER_UPLOAD_MAX_VIDEO_BYTES", int, defaults.upload_max_video_bytes),
             monitor=get("SERVER_MONITOR", parse_bool, defaults.monitor),
             sampling_rate=get("SAMPLING_RATE", int, defaults.sampling_rate),
+            resume_window=get("SERVER_RESUME_WINDOW", float, defaults.resume_window),
             monitor_interval=get("SERVER_MONITOR_INTERVAL", float, defaults.monitor_interval),
             status_timeout=get("SERVER_STATUS_TIMEOUT", float, defaults.status_timeout),
-            media_api_url=get("SERVER_MEDIA_API_URL", str, defaults.media_api_url),
-            media_rtsp_url=get("SERVER_MEDIA_RTSP_URL", str, defaults.media_rtsp_url),
-            media_binary=get("SERVER_MEDIA_BINARY", str, defaults.media_binary),
-            media_config=get("SERVER_MEDIA_CONFIG", str, defaults.media_config),
         )

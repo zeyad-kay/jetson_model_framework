@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import BinaryIO, Callable, Optional, Union
 
 import numpy as np
 
@@ -16,7 +16,9 @@ class PcmReader:
         reader.close()           # closes the file
 
     span(index) gives the samples [begin, end) of the audio that chunk index (from 0) covers;
-    chunks may overlap, and the reader reads the overlap from the file again. samples is a
+    chunks may overlap, and the reader reads the overlap from the file again. With start, the
+    audio begins at that sample of the file (the chunks' spans are counted from it), and the
+    samples before are never read. samples is a
     float32 array in [-1, 1) of the next chunk, once the file holds all of it. Once the
     recorder has marked the file complete (<path>.done, see common.io.done_marker) and the
     rest no longer fills a chunk, the final read (final True) hands out the rest of the audio
@@ -29,12 +31,13 @@ class PcmReader:
 
     BYTES_PER_SAMPLE = 2
 
-    def __init__(self, path: Union[str, Path], span: Callable[[int], tuple[int, int]]):
+    def __init__(self, path: Union[str, Path], span: Callable[[int], tuple[int, int]], start: int = 0):
         self.path = Path(path)
         self.done_path = done_marker(self.path)
         self._span = span
+        self._start = start  # the sample of the file the audio begins at
         self._index = 0  # the next chunk to hand out
-        self._file = None
+        self._file: Optional[BinaryIO] = None
         self._finished = False  # whether the final read was made
 
     def read(self) -> Optional[dict]:
@@ -45,7 +48,7 @@ class PcmReader:
             received = os.path.getsize(self.path) // self.BYTES_PER_SAMPLE
         except FileNotFoundError:
             received = 0
-        begin, end = self._span(self._index)
+        begin, end = (self._start + n for n in self._span(self._index))
         if received >= end:
             self._index += 1
             return {"samples": self._read(begin, end), "final": False}

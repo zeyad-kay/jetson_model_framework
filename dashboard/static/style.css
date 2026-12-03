@@ -83,8 +83,8 @@ button, select { font: inherit; color: inherit; }
 .status[data-state="processing"] { color: var(--processing); background: var(--processing-bg); border-color: var(--processing-border); }
 .status[data-state="processing"] .icon { fill: var(--processing); animation: pulse 2s ease-in-out infinite; }
 /* Stalled, or any step that failed: amber, after the states so it wins. */
-.status[data-state="stalled"], .status[data-problem="true"] { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
-.status[data-state="stalled"] .icon, .status[data-problem="true"] .icon { fill: var(--warn); }
+.status[data-state="stalled"], .status[data-state="offline"], .status[data-problem="true"] { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+.status[data-state="stalled"] .icon, .status[data-state="offline"] .icon, .status[data-problem="true"] .icon { fill: var(--warn); }
 @keyframes pulse { 50% { opacity: 0.45; } }
 .session-picker { flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; padding: 12px 16px; }
 .session-picker .label { font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-muted); }

@@ -10,12 +10,13 @@ Each result carries {code, name, match, score, codeable, system}.
   interventions -> ICD-10-PCS (local)
 
 The embedding index (<system>.emb.npy + <system>.codes.json) lives under terminology/index in this
-folder by default. Override with the index_dir argument (the service passes
+directory by default. Override with the index_dir argument (the service passes
 <LLM_EXTRACTION_DIR>/terminology/index).
 
 Import: from llm_extraction_service.terminology_linker import Linker, rxnav_rxcui
 """
 import json, os, re
+from typing import Any, Optional
 import numpy as np
 import torch
 from transformers import AutoTokenizer, AutoModel
@@ -24,19 +25,19 @@ from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
 SAP = "cambridgeltl/SapBERT-from-PubMedBERT-fulltext"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-def default_index_dir():
+def default_index_dir() -> str:
     return os.path.join(HERE, "terminology", "index")
 
 # Exact-match normalization: the Whisper English text normalizer (lowercases, maps spelled-out
 # numbers to digits, standardizes units/spelling) — more matches land before the SapBERT fallback.
 # Both the index keys and the query are normalized through this, so exact matching stays consistent.
 _WHISPER_NORM = EnglishTextNormalizer({})
-def _nrm(s):
+def _nrm(s: Optional[str]) -> str:
     return _WHISPER_NORM(s or "")
 
 
 class Linker:
-    def __init__(self, threshold=0.70, index_dir=None):
+    def __init__(self, threshold: float = 0.70, index_dir: Optional[str] = None) -> None:
         idx = index_dir or default_index_dir()
         if not os.path.isdir(idx):
             raise SystemExit(f"code index not found at {idx}. Place the embedding index there "
@@ -45,31 +46,31 @@ class Linker:
         self.tok = AutoTokenizer.from_pretrained(SAP)
         self.model = AutoModel.from_pretrained(SAP).to(self.dev).eval()
         self.thr = threshold
-        self.vocab = {}       # system -> (emb tensor, codes list)
-        self.exact = {}       # system -> {normalized term -> index}
+        self.vocab: dict[str, tuple[torch.Tensor, list[dict]]] = {}  # system -> (emb tensor, codes list)
+        self.exact: dict[str, dict[str, int]] = {}  # system -> {normalized term -> index}
         for f in os.listdir(idx):
             if f.endswith(".emb.npy"):
                 sys = f[:-len(".emb.npy")]
                 emb = np.load(f"{idx}/{sys}.emb.npy").astype(np.float32)
                 codes = json.load(open(f"{idx}/{sys}.codes.json"))
                 self.vocab[sys] = (torch.tensor(emb, device=self.dev), codes)
-                ex = {}
+                ex: dict[str, int] = {}
                 for i, rec in enumerate(codes):
                     key = _nrm(rec.get("term") or rec.get("name"))
                     if key and key not in ex:      # first occurrence wins
                         ex[key] = i
                 self.exact[sys] = ex
 
-    def _disp(self, rec):
+    def _disp(self, rec: dict) -> str:
         return rec.get("name") or rec.get("term") or ""
 
-    def _embed(self, name):
+    def _embed(self, name: str) -> torch.Tensor:
         b = self.tok([name], padding=True, truncation=True, max_length=64, return_tensors="pt").to(self.dev)
         with torch.no_grad():
             e = self.model(**b).last_hidden_state[:, 0, :]
         return torch.nn.functional.normalize(e, dim=1)[0]
 
-    def link(self, name, system):
+    def link(self, name: Optional[str], system: str) -> Optional[dict[str, Any]]:
         """Hybrid link of `name` in `system`. None if the system has no index."""
         if not name or system not in self.vocab:
             return None
@@ -86,7 +87,7 @@ class Linker:
                 "score": round(score, 3), "codeable": score >= self.thr, "system": system}
 
 
-def rxnav_rxcui(name, timeout=10):
+def rxnav_rxcui(name: str, timeout: float = 10) -> Optional[dict[str, Any]]:
     """RxNorm concept via the public RxNav API (no license). Returns {rxcui, name, ...}."""
     import urllib.request, urllib.parse
     try:

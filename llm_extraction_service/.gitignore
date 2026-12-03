@@ -1,5 +1,5 @@
 # Terminology embedding index — too big for git (icd10pcs/snomed .npy exceed GitHub's 100MB limit).
-# Keep the folder path, not the files; rebuild or download the index locally.
+# Keep the directory path, not the files; rebuild or download the index locally.
 terminology/index/*.npy
 terminology/index/*.codes.json
 
@@ -11,6 +11,6 @@ __pycache__/
 # OS
 .DS_Store
 
-# Patient data — never commit (keep the folder paths only)
+# Patient data — never commit (keep the directory paths only)
 dataset/subjectid_*.json
 dataset/ground_truth/*.xlsx

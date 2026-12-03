@@ -10,3 +10,4 @@ artifacts
 old_epcr
 hf_cache
 tests/integration/extraction/replays/
+dashboard_data

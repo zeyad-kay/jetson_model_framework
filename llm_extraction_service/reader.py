@@ -9,7 +9,7 @@ from common.utils import read_segments
 class SegmentReader:
     """Reads an ASR segments.json as the ASR service adds segments to it: each segment once, in order.
 
-        reader = SegmentReader(path)
+        reader = SegmentReader(path)          # or SegmentReader(path, after=n): from segment n + 1
         segment = reader.read()   # the next new segment, or None if there is none yet
         reader.close()            # nothing to release
 
@@ -20,11 +20,11 @@ class SegmentReader:
     segment has been handed out.
     """
 
-    def __init__(self, path: Union[str, Path]):
+    def __init__(self, path: Union[str, Path], after: int = 0) -> None:
         self.path = Path(path)
         self.done_path = done_marker(self.path)
-        self._pending = collections.deque()  # segments read but not handed out yet
-        self._last_id = 0  # segment_id of the last segment read
+        self._pending: collections.deque[dict] = collections.deque()  # segments read but not handed out yet
+        self._last_id = after  # segment_id of the last segment read: those up to it are skipped
 
     def read(self) -> Optional[dict]:
         if not self._pending:

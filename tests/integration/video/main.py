@@ -3,7 +3,8 @@
 Creates a session for the video service, then writes video/inputs/video.mp4's video
 in real time into <session>/video/video.ts as H.264 in MPEG-TS, as the server records
 it. When the file has been played out it marks it complete (video.ts.done), waits for
-the service to finish, and checks the frames it saved: <session>/video/wounds/*.jpg.
+the service to mark its frames complete (video/wounds.done, which must say {"status": "ok"}),
+and checks the frames it saved: <session>/video/wounds/*.jpg.
 
     docker compose run --rm video_test
     docker compose run --rm video_test --video-file /tests/integration/video/inputs/clip.mp4
@@ -26,8 +27,8 @@ VIDEO = HERE / "inputs" / "video.mp4"
 def ffmpeg_cmd(ffmpeg: str, video: Path) -> list[str]:
     """Encodes `video`'s first video stream at its native rate (-re) to H.264 MPEG-TS on stdout.
 
-    Like the e2e client, a keyframe every second and no B-frames, so the
-    stream matches what the phone publishes and the server copies to video.ts.
+    A keyframe every second and no B-frames, so the stream is H.264 in MPEG-TS
+    like what the server writes to video.ts.
     The audio track is dropped.
     """
     return [
@@ -71,7 +72,7 @@ def main() -> None:
 
     video = harness.require_file(args.video_file)
     feed, dry_run = harness.ffmpeg_feed(ffmpeg_cmd(args.ffmpeg, video), "video/video.ts")
-    harness.run("video_service", args, feed, dry_run, verify, "video/video.ts")
+    harness.run("video_service", args, feed, dry_run, verify, "video/video.ts", "video/wounds")
 
 
 if __name__ == "__main__":

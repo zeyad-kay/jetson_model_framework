@@ -5,13 +5,16 @@ import os
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from common.log import get_logger
 from common.model import StreamingModel
 from common.singleton import SingletonMeta
 from common.utils import as_list, quote_time, word_tokens
 from llm_extraction_service import schema
+
+if TYPE_CHECKING:
+    from llm_extraction_service.terminology_linker import Linker  # imports torch
 
 log = get_logger(__name__)
 
@@ -113,7 +116,7 @@ class LLMModel(StreamingModel, metaclass=SingletonMeta):
         import yaml
 
         shared = (yaml.safe_load(shared_path.read_text()) if shared_path.exists() else None) or {}
-        fragments = {}
+        fragments: dict[str, Any] = {}
         fragments.update(shared.get("instructions") or {})
         fragments.update(shared.get(f"{name}_fields") or {})
         fragments.update({k + "_def": v for k, v in (shared.get("definitions") or {}).items()})
@@ -216,9 +219,9 @@ class QwenExtractor(LLMModel):
                        ([f"missing: {', '.join(c + '.txt' for c in missing)}"] if missing else [])
             raise ValueError(f"prompts in {prompt_path}: {'; '.join(problems)}"
                              f" (there must be one <category>.txt for each of {', '.join(self.CATEGORIES)})")
-        self._linker = None
-        self._rxnav = None
-        self._link_cache = {}  # (name, system) -> code
+        self._linker: Optional["Linker"] = None
+        self._rxnav: Optional[Callable[[str], Optional[dict]]] = None
+        self._link_cache: dict[tuple[str, str], Any] = {}  # (name, system) -> code
         if link:
             from llm_extraction_service.terminology_linker import Linker, rxnav_rxcui
 
@@ -231,8 +234,8 @@ class QwenExtractor(LLMModel):
 
         if not torch.cuda.is_available():
             raise RuntimeError("no CUDA GPU available; the LLM models run on GPU only")
-        self._tokenizer = AutoTokenizer.from_pretrained(model_id)
-        self._model = AutoModelForCausalLM.from_pretrained(
+        self._tokenizer: Any = AutoTokenizer.from_pretrained(model_id)
+        self._model: Any = AutoModelForCausalLM.from_pretrained(
             model_id, dtype=getattr(torch, dtype), device_map="auto"
         )
 
@@ -369,11 +372,17 @@ class QwenExtractor(LLMModel):
         in the current (or last) session."""
         return self._validation_errors
 
-    def start(self, categories: Optional[Iterable[str]] = None) -> None:
+    def start(self, categories: Optional[Iterable[str]] = None,
+              extractions: Optional[dict[str, list]] = None) -> None:
         """Begins a session: no extractions yet, every category extracted, the counters at zero.
 
         categories limits the session to those categories (the others are never prompted
         and stay empty); by default every category in CATEGORIES is extracted.
+
+        extractions ({category: records}, as predict() returns them) carries on a session from
+        the records an earlier run extracted; a category it leaves out starts empty. The
+        categories are all extracted again: a complete one turns off once QUIET_SEGMENTS more
+        segments add nothing to it.
         """
         if categories is not None:
             categories = set(categories)
@@ -384,7 +393,7 @@ class QwenExtractor(LLMModel):
         self._validation_errors = 0
         self._extracting = {c: on and (categories is None or c in categories) for c, on in self.CATEGORIES.items()}
         self._quiet = {c: 0 for c in self.CATEGORIES}  # segments in a row that added nothing to c
-        self._extractions = {c: [] for c in self.CATEGORIES}
+        self._extractions = {c: list((extractions or {}).get(c) or []) for c in self.CATEGORIES}
 
     def predict(self, segment: dict) -> dict[str, Any]:
         """Takes in the session's next segment and returns the extractions once it is in.
@@ -448,7 +457,7 @@ class QwenExtractor(LLMModel):
                                segment_id=segment_id)
         return new
 
-    def _update_quiet(self, category: str, records: list[dict], added: bool, segment_id) -> None:
+    def _update_quiet(self, category: str, records: list[dict], added: bool, segment_id: Any) -> None:
         """Counts the segments in a row that added nothing to a complete category, and turns the
         category off once there are QUIET_SEGMENTS of them. A segment that adds a record, or
         a category that isn't complete, restarts the count. Only segments the model gave a
@@ -463,15 +472,15 @@ class QwenExtractor(LLMModel):
             log.info("segment %s: %s is complete and %d segments added nothing; no more calls for it",
                      segment_id, category, self._quiet[category])
 
-    def _resolve_medications(self, items: list[dict], records: list[dict], segment_id) -> list[dict]:
+    def _resolve_medications(self, items: list[dict], records: list[dict], segment_id: Any) -> list[dict]:
         """Gives each new administration its id ("<standard name>-<n>", n counting that medication's
         administrations from 1), and keeps an update only when its ref names an administration
         already extracted, an infusion for rate_changed and stopped; others are dropped and logged."""
         admins = {a["id"]: a for a in schema.merge_medications(records)}
-        counts = {}
+        counts: dict[str, int] = {}
         for a in admins.values():
             counts[a["standard_name"].lower()] = counts.get(a["standard_name"].lower(), 0) + 1
-        kept = []
+        kept: list[dict] = []
         for it in items:
             if it["action"] in schema.Medication.ACTIONS:
                 name = it["standard_name"].lower()
@@ -490,7 +499,8 @@ class QwenExtractor(LLMModel):
             log.warning("segment %s: medications: dropped an update: %s", segment_id, problem)
         return kept
 
-    def _validate(self, category: str, items: list, time_of, segment_id) -> list[dict]:
+    def _validate(self, category: str, items: list, time_of: Callable[[str], Optional[float]],
+                  segment_id: Any) -> list[dict]:
         """The valid items of a validated category, their quotes timed with time_of, in the
         templates' format; each dropped item or quote is logged (see schema.validate)."""
         valid, errors = schema.validate(category, items, time_of)
@@ -500,7 +510,7 @@ class QwenExtractor(LLMModel):
         return valid
 
     @staticmethod
-    def _quote_timer(words: list[dict]):
+    def _quote_timer(words: list[dict]) -> Callable[[str], Optional[float]]:
         """time_of(text) for a segment: the start of the run of the segment's words the quote
         best matches, or None when it matches none."""
         tokens = word_tokens(words)
@@ -536,8 +546,10 @@ class QwenExtractor(LLMModel):
         system = {"medications": "atc", "interventions": "icd10pcs"}.get(category)
         if system is None:
             return
+        linker = self._linker
+        assert linker is not None  # called only with link
 
-        def cached(name: str, system: str, lookup):
+        def cached(name: str, system: str, lookup: Callable[[str], Any]) -> Any:
             key = (name, system)
             if key not in self._link_cache:
                 self._link_cache[key] = lookup(name)
@@ -549,6 +561,6 @@ class QwenExtractor(LLMModel):
             name = item.get("standard_name") or item.get("entity")  # "ketamine" links better than "ket"
             if not name:
                 continue  # a medication update: its administration has the codes
-            item[system] = cached(name, system, lambda n: self._linker.link(n, system))
+            item[system] = cached(name, system, lambda n: linker.link(n, system))
             if category == "medications" and self._rxnav is not None:
                 item["rxnorm"] = cached(name, "rxnorm", self._rxnav)
