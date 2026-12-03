@@ -23,7 +23,7 @@ def main() -> None:
     # The model services' heartbeats, the sessions (for those services), and the HTTP API the
     # client uses to run them. Each starts after the ones before it and stops before them.
     services = WorkerServiceManager(config.services, config.status_timeout, config.monitor_interval, config.monitor)
-    sessions = SessionManager(config.sessions_dir, config.sampling_rate, services.names)
+    sessions = SessionManager(config.sessions_dir, config.sampling_rate, services.names, config.resume_window)
     api = Api(sessions, services, config.upload_max_audio_bytes, config.upload_max_video_bytes)
     with services, sessions, Listener(config.host, config.port, api.routes):
         stop_event.wait()

@@ -67,9 +67,15 @@ class UploadStore:
     a session only once it has uploaded all of it). The store's converter follows what is
     stored with wait_for_new_chunks().
 
-    Subclasses say how many units a piece of `size` bytes is (_units), and open the raw store
-    (_open_store), store a piece in it (_write) and close it (_close_store), all under
-    self._cond.
+    open() counts what the raw store holds already as stored: nothing for a new session; for a
+    session a previous run of the server was recording when it died, what that run stored, so
+    the client goes on uploading from there (it uploads from received(), whatever it was told
+    before). Every piece is on disk before the reply that acknowledges it, so that is at least
+    all the client was told is stored.
+
+    Subclasses say how many units a piece of `size` bytes is (_units), and open the raw store,
+    saying how much it holds (_open_store), store a piece in it (_write) and close it
+    (_close_store), all under self._cond.
     """
 
     what: str = "store"  # what the store holds, for messages
@@ -84,12 +90,15 @@ class UploadStore:
         self._closed = False
 
     def open(self) -> None:
-        """Opens the raw store and starts taking uploads. A no-op if opened (or closed) before."""
+        """Opens the raw store, counting what it holds already, and starts taking uploads. A no-op
+        if opened (or closed) before."""
         with self._cond:
             if self._opened or self._closed:
                 return
-            self._open_store()
+            self._received = self._open_store()
             self._opened = True
+            if self._received:
+                log.info("session %s's %s: %d stored by a previous run", self.name, self.what, self._received)
 
     def close(self) -> None:
         """Takes no more uploads, closes the raw store, and wakes the converter so it converts the
@@ -161,8 +170,9 @@ class UploadStore:
         """How many units (what received() counts) a piece of `size` bytes is."""
         raise NotImplementedError
 
-    def _open_store(self) -> None:
-        """Under self._cond: opens the raw store."""
+    def _open_store(self) -> int:
+        """Under self._cond: opens the raw store; returns how much it holds already (units)."""
+        return 0
 
     def _write(self, path: Path) -> None:
         """Under self._cond: stores the piece at `path` durably; on failure, raises OSError and
@@ -174,7 +184,8 @@ class UploadStore:
 
 class AudioUploadStore(UploadStore):
     """One session's audio: appends each upload to raw_path (audio/audio.aac). Its units are
-    bytes: each upload is appended at its offset, the end of what is stored."""
+    bytes: each upload is appended at its offset, the end of what is stored. What it holds is
+    raw_path's length: a piece cut off by a crash leaves a start of it, the stream's next bytes."""
 
     what = "audio"
 
@@ -186,9 +197,10 @@ class AudioUploadStore(UploadStore):
     def _units(self, size: int) -> int:
         return size
 
-    def _open_store(self) -> None:
+    def _open_store(self) -> int:
         self._fd = os.open(self.raw_path, os.O_WRONLY | os.O_CREAT, 0o644)
         self._size = os.lseek(self._fd, 0, os.SEEK_END)
+        return self._size
 
     def _write(self, path: Path) -> None:
         """Appends the piece at `path` to raw_path, copied in the kernel (copy_file_range), and
@@ -223,9 +235,15 @@ class AudioUploadStore(UploadStore):
 class VideoUploadStore(UploadStore):
     """One session's video: stores each uploaded MP4 chunk in raw_path (video/chunks/), chunk n
     as chunk_path(n), once chunks 0..n-1 are. Its units are chunks. The converter deletes each
-    once it has converted it."""
+    once it has converted it, so what it holds is the `converted` chunks the converter has
+    recorded it converted (server/converters.py, RemuxProgress), and the chunks in raw_path from
+    there on. A chunk is renamed into place whole, so one in raw_path is complete."""
 
     what = "video"
+
+    def __init__(self, chunks_dir: Union[str, Path], converted: int = 0) -> None:
+        super().__init__(chunks_dir)
+        self.converted = converted
 
     def chunk_path(self, number: int) -> Path:
         """Where chunk `number` is stored until it is converted."""
@@ -234,8 +252,12 @@ class VideoUploadStore(UploadStore):
     def _units(self, size: int) -> int:
         return 1
 
-    def _open_store(self) -> None:
+    def _open_store(self) -> int:
         self.raw_path.mkdir(exist_ok=True)
+        stored = self.converted
+        while self.chunk_path(stored).exists():
+            stored += 1
+        return stored
 
     def _write(self, path: Path) -> None:
         with open(path, "rb") as f:

@@ -251,3 +251,62 @@ def test_only_the_active_session_can_be_stopped(sessions: SessionManager) -> Non
     with pytest.raises(NotActive, match=f"session {first.id} isn't active; {second.id} is"):
         sessions.stop(first.id)
     assert sessions.stop(second.id) is second
+
+
+def crashed(sessions_dir: Path, name: str, age: float, still: float) -> Path:
+    """A session a run of the server died recording: created `age` seconds ago, its audio stored
+    (audio.aac) and partly decoded (audio.pcm), last changed `still` seconds ago, nothing marked."""
+    import os
+    import time
+
+    from conftest import make_session
+
+    directory = make_session(sessions_dir, name, age=age)
+    (directory / "audio" / "audio.aac").write_bytes(b"abcdef")
+    (directory / "audio" / "audio.pcm").write_bytes(b"abc")
+    then = time.time() - still
+    for path in (directory / "audio" / "audio.aac", directory / "audio" / "audio.pcm"):
+        os.utime(path, (then, then))
+    return directory
+
+
+def test_resumable_is_the_newest_session_if_it_was_left_recording_and_changed_lately(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from common.io import write_done
+
+    older = crashed(tmp_path, "older", age=200, still=5)
+    newest = crashed(tmp_path, "newest", age=100, still=5)
+    assert server_sessions.resumable(tmp_path, 60) == newest  # only the newest can have been recording
+    assert server_sessions.resumable(tmp_path, 0) is None  # never carry on
+    then = time.time() - 120
+    for path in newest.rglob("audio.*"):
+        os.utime(path, (then, then))
+    assert server_sessions.resumable(tmp_path, 60) is None  # still for too long
+    assert server_sessions.resumable(tmp_path, 300) == newest
+    write_done(newest / "audio" / "audio.pcm")
+    assert server_sessions.resumable(tmp_path, 300) is None  # being stopped: not to carry on with
+    assert older.exists() and server_sessions.resumable(tmp_path / "missing", 60) is None
+
+
+def test_the_server_carries_on_with_the_session_it_died_recording(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="server")
+    old = crashed(tmp_path, "old", age=7200, still=7000)
+    cut = crashed(tmp_path, "cut", age=60, still=1)
+    (cut / "audio" / ".incoming-abc").write_bytes(b"x")  # an upload cut off by the crash
+    sessions = SessionManager(tmp_path, 16000, [], resume_window=60)
+    sessions.open()
+    try:
+        session = sessions.get("cut")
+        assert session is not None and session.audio.received() == 6
+        assert not (cut / "audio" / ".incoming-abc").exists()
+        store(session.audio, 6, b"gh")  # the client goes on from what the server holds
+        assert sessions.stop("cut") is session
+        assert read(done_marker(session.audio_pcm)) == read(done_marker(session.video_ts)) == {"status": "ok"}
+        assert session.audio_pcm.read_bytes() == b"abcdefgh"
+        assert read(done_marker(old / "audio" / "audio.pcm")) == {"status": "aborted"}
+        assert "session cut was being recorded when the server stopped: carrying on with it" in caplog.text
+    finally:
+        sessions.close()

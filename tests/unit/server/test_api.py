@@ -18,6 +18,7 @@ from typing import Any, Optional
 import pytest
 
 from common.io import done_marker
+from conftest import wait_until
 from server.api import Api
 from server.listener import Listener, Router
 from server.services import WorkerServiceManager
@@ -336,3 +337,52 @@ def test_a_client_that_sends_its_body_without_waiting_for_100_continue(server: S
     status, body = request(connect(), "PUT", f"{url}?offset=0", b"abcd", expect)
     assert status == 409 and body["received"] == 4
     assert get(sessions, session_id).audio_aac.read_bytes() == b"abcd"
+
+
+def test_after_a_crash_the_client_carries_on_with_its_session_from_what_the_server_holds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(AudioDecoder, "decoder_cmd", staticmethod(lambda rate: ["cat"]))
+    monkeypatch.setattr(VideoRemuxer, "remux", staticmethod(fake_remux))
+    services = WorkerServiceManager([], status_timeout=15, monitor_interval=20, monitor=False)
+
+    def serve() -> tuple[SessionManager, Listener]:
+        sessions = SessionManager(tmp_path, 16000, [], resume_window=60)
+        sessions.open()
+        listener = Listener("127.0.0.1", 0, Api(sessions, services, 100, 200).routes)
+        listener.start()
+        return sessions, listener
+
+    def connect(listener: Listener) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection("127.0.0.1", listener.port, timeout=5)
+
+    sessions, listener = serve()
+    session_id = request(connect(listener), "POST", "/sessions")[1]["session_id"]
+    assert request(connect(listener), "PUT", f"/sessions/{session_id}/audio?offset=0", b"abc")[0] == 200
+    assert request(connect(listener), "PUT", f"/sessions/{session_id}/video/0", b"c0")[0] == 200
+    session = get(sessions, session_id)
+    assert wait_until(lambda: session.audio_pcm.exists() and session.audio_pcm.read_bytes() == b"abc")
+    assert wait_until(lambda: session.video_ts.exists() and session.video_ts.read_bytes() == b"c0")
+    # The server dies: no stop, nothing marked; its decoder goes with it.
+    listener.close()
+    proc = session.audio_decoder._proc
+    assert proc is not None
+    proc.kill()
+    proc.wait()
+
+    sessions, listener = serve()  # started again
+    try:
+        assert request(connect(listener), "GET", f"/sessions/{session_id}/audio") == (200, {"received": 3})
+        assert request(connect(listener), "GET", f"/sessions/{session_id}/video") == (200, {"received": 1})
+        status, body = request(connect(listener), "PUT", f"/sessions/{session_id}/audio?offset=0", b"abc")
+        assert status == 409 and body["received"] == 3  # a retry of what it holds
+        assert request(connect(listener), "PUT", f"/sessions/{session_id}/audio?offset=3", b"def")[0] == 200
+        assert request(connect(listener), "PUT", f"/sessions/{session_id}/video/1", b"c1")[0] == 200
+        status, body = request(connect(listener), "POST", f"/sessions/{session_id}/stop")
+        assert status == 200 and (body["audio_received"], body["video_received"]) == (6, 2)
+        session = get(sessions, session_id)
+        assert json.loads(done_marker(session.audio_pcm).read_text()) == {"status": "ok"}
+        assert json.loads(done_marker(session.video_ts).read_text()) == {"status": "ok"}
+        assert session.audio_pcm.read_bytes() == b"abcdef" and session.video_ts.read_bytes() == b"c0c1"
+    finally:
+        listener.close()
+        sessions.close()

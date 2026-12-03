@@ -96,3 +96,23 @@ def test_a_failed_chunk_store_keeps_nothing_of_it(tmp_path: Path, monkeypatch: p
     assert put(store, 1, b"one") == 2
     assert remuxer.finish() == "ok"
     assert remuxer.output_path.read_bytes() == b"zeroone"
+
+
+def test_an_audio_store_opened_again_takes_up_where_the_file_ends(tmp_path: Path) -> None:
+    (tmp_path / "audio.aac").write_bytes(b"abcdef")  # stored by a run of the server that died
+    store = AudioUploadStore(tmp_path / "audio.aac")
+    store.open()
+    assert store.received() == 6
+    assert not store.is_valid(0) and store.is_valid(6)
+    assert put(store, 6, b"gh") == 8
+    assert (tmp_path / "audio.aac").read_bytes() == b"abcdefgh"
+
+
+def test_a_video_store_opened_again_counts_the_converted_chunks_and_those_still_stored(tmp_path: Path) -> None:
+    chunks = tmp_path / "chunks"
+    chunks.mkdir()
+    for number in (3, 4, 6):  # 0-2 converted and deleted; 6 isn't next to 4, so it can't be stored
+        (chunks / f"{number:06d}.mp4").write_bytes(b"x")
+    store = uploads.VideoUploadStore(chunks, converted=3)
+    store.open()
+    assert store.received() == 5 and store.is_valid(5)

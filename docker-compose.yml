@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: server/Dockerfile
+    # Started again if it dies (or the Jetson restarts); it carries on with the session it was
+    # recording (SERVER_RESUME_WINDOW).
+    restart: unless-stopped
     env_file:
       - path: .env
         required: true

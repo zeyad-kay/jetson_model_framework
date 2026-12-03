@@ -66,9 +66,9 @@ class Docker:
         return ((me.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project")
 
     def compose_container(self, service: str) -> str:
-        """The id of compose service `service`'s container, in this one's compose project if this
-        runs in one; DockerError unless there is exactly one."""
-        labels = [f"com.docker.compose.service={service}"]
+        """The id of compose service `service`'s container (not one `docker compose run` made), in
+        this one's compose project if this runs in one; DockerError unless there is exactly one."""
+        labels = [f"com.docker.compose.service={service}", "com.docker.compose.oneoff=False"]
         project = self._own_project()
         if project:
             labels.append(f"com.docker.compose.project={project}")

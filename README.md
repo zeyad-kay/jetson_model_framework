@@ -62,6 +62,7 @@ uses its default from the service's `config.py`. Restart the affected services a
 | `SERVER_PORT` | `8000` | its port (see [Client API](#client-api)) |
 | `SERVER_UPLOAD_MAX_AUDIO_BYTES` | `2097152` | the most bytes one audio upload may hold (2 MiB, about 5 minutes of 48 kbps AAC) |
 | `SERVER_UPLOAD_MAX_VIDEO_BYTES` | `134217728` | the most bytes one video chunk may hold (128 MiB) |
+| `SERVER_RESUME_WINDOW` | `1800` | if the server dies while recording a session, it carries on with it when it starts again if the session's recordings changed within this many seconds; `0`: never (it is marked `aborted`). At most `SESSION_ABANDON_TIMEOUT` (see [If the server dies](#if-the-server-dies)) |
 | `SERVER_MONITOR` | `true` | check the services' heartbeats in the background, logging when one goes up or down |
 | `SERVER_MONITOR_INTERVAL` | `20` | seconds between heartbeat checks |
 | `SERVER_STATUS_TIMEOUT` | `15` | a service whose heartbeat is older than this many seconds counts as down |
@@ -206,9 +207,12 @@ backlog from a network drop. The stop ends both streams with what the server hol
 the server to finish converting them, marks each recording complete `ok` (`failed` if it
 couldn't be written), and replies; the reply's counts let the
 client check them against what it uploaded; uploads after it get `410`. If the server is
-stopped during a session, the session ends the same way. Requests about a session from an
-earlier run of the server get `404`: if that run was cut off by a crash or a kill, it marked
-the session `aborted` when it started again.
+stopped during a session, the session ends the same way. If the server dies during a session,
+it carries on with it when it is back (see [If the server dies](#if-the-server-dies)): the
+client's requests fail meanwhile, and once it is back its uploads go on from the server's count
+as after any failed upload. Requests about any other session from an earlier run of the server
+get `404`: if that run was cut off by a crash or a kill, it marked the session `aborted` when it
+started again.
 
 **Uploads.** Every upload reply is JSON with `received`, what the server holds: bytes of audio,
 chunks of video (so also the number of the next chunk). It is the client's pointer for each:
@@ -288,7 +292,7 @@ marker before reading (`done_marker`, `write_done` in `common/io.py`).
 |---|---|
 | `ok` | the file is complete |
 | `failed` | its writer failed part way; the file holds what it wrote until then |
-| `aborted` | a recording the server was cut off from by a crash or a kill; the server marks it when it starts again |
+| `aborted` | a recording the server was cut off from by a crash or a kill and doesn't carry on with (older than the newest session, or still for more than `SERVER_RESUME_WINDOW` seconds); the server marks it when it starts again |
 | `abandoned` | a service gave up waiting for its input, which nobody marked complete and nothing in the session changed for `SESSION_ABANDON_TIMEOUT` seconds; it processed all the input there was |
 
 Each marker's status is about its own file: a service whose input ended `aborted` or
@@ -346,10 +350,37 @@ off instead of starting over:
 
 To redo the newest session from scratch, delete the service's outputs and its marker.
 
+### If the server dies
+
+The server restarts on its own (`restart: unless-stopped`) and carries on with the session it
+was recording, so the phone goes on uploading to the same session:
+- When it starts, if the newest session has neither recording marked complete and its
+  recordings changed within `SERVER_RESUME_WINDOW` seconds (1800 by default), that session is
+  active again (`resumable` and `SessionManager.open` in `server/sessions.py`).
+- What it holds is what is on disk: the length of `audio/audio.aac`, and the video chunks
+  converted plus those still in `video/chunks/`. Every upload is on disk before the reply that
+  acknowledges it, so that is at least what the phone was told. The phone uploads from the
+  server's count (`GET .../audio`, `GET .../video`), as it does after any failed upload, so it
+  needs to do nothing special: its uploads fail while the server is down, and once it is back
+  they go on from there.
+- The audio decoder decodes `audio/audio.aac` again from its start and appends to
+  `audio/audio.pcm` only what that doesn't hold yet. The same bytes decode to the same PCM
+  however they are fed, so `audio.pcm` ends up as one decoder would have made it.
+- The video remuxer records its progress after each chunk in `video/remuxed.json` (the chunks
+  converted, where the next one's timestamps start, how long `video.ts` is), and carries on
+  from there: it cuts `video.ts` back to that length (a chunk appended but not recorded is
+  remuxed again, to the same bytes) and deletes the chunks it had converted.
+- The model services read the recordings as they grow, as before; they notice nothing but a
+  pause.
+
+`server_test --restart-after <s>` tests this against the real server (see the tests below).
+A planned stop (`docker compose stop server`, SIGTERM) still ends the session, as before.
+
 A session whose input is never marked complete can't hold the services up for good:
 - When the server starts, it marks the recordings a previous run left unfinished (a
   session with no `audio.pcm.done` or `video.ts.done`) `aborted` (`abort_unfinished` in
-  `server/sessions.py`), so the services finish those sessions.
+  `server/sessions.py`), so the services finish those sessions; all but the session it
+  carries on with.
 - A service gives up on its session once its reader has had nothing new and nothing in the
   session's directory has changed for `SESSION_ABANDON_TIMEOUT` seconds, and marks its output
   `abandoned`. For when the writer is gone and the server doesn't restart, e.g. an
@@ -672,6 +703,7 @@ Options go after the test's name, e.g. `docker compose run --rm llm_extraction_t
 | `llm_extraction_test` | `--ground-truth <dir>` | score against other ground truth |
 | `server_test` | `--audio-file <aac>`, `--video-file <mp4>`, `--ground-truth <dir>`, `--chunk-seconds <s>` | the inputs (default `server/inputs/audio.aac` and `video.mp4`), the ground truth for them (default `server/ground_truth/`), and each video chunk's length, the video's keyframe interval (default 2; at most half the video) |
 | `server_test` | `--host <ip>`, `--port <n>` | where the server is (default `127.0.0.1:8000`) |
+| `server_test` | `--restart-after <s>` | kill the server's container (SIGKILL) that many seconds into the recording and start it again; it must carry on with the session, and every check after the stop is the same, byte for byte and frame for frame |
 
 Paths are inside the test container, where `tests/integration/` is at `/tests/integration/`
 and the sessions directory at `/sessions/`.

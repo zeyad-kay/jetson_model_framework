@@ -17,7 +17,8 @@ from pathlib import Path
 import pytest
 
 from conftest import wait_until
-from server.converters import AudioDecoder
+from server.converters import AudioDecoder, RemuxProgress, VideoRemuxer
+from server.uploads import VideoUploadStore
 from upload_helpers import fake_remux, make_audio, make_video, put
 
 
@@ -124,3 +125,69 @@ def test_the_real_remux_joins_mp4_chunks_into_one_continuous_stream(tmp_path: Pa
     assert len(pts) == 150  # 3 chunks of 2 s at 25 fps
     steps = sorted(b - a for a, b in zip(sorted(pts), sorted(pts)[1:]))
     assert abs(steps[0] - 0.04) < 0.002 and abs(steps[-1] - 0.04) < 0.002  # no gap, no overlap
+
+
+def test_the_decoder_carries_on_with_the_pcm_a_previous_run_decoded(tmp_path: Path) -> None:
+    directory = tmp_path / "s1" / "audio"
+    directory.mkdir(parents=True)
+    (directory / "audio.aac").write_bytes(b"abcdef")  # what the previous run stored
+    (directory / "audio.pcm").write_bytes(b"abc")  # and decoded before it died
+    store, decoder = make_audio(tmp_path)
+    assert store.received() == 6
+    put(store, 6, b"gh")
+    assert decoder.finish() == "ok"
+    assert decoder.output_path.read_bytes() == b"abcdefgh"  # as if one decoder had had it all
+
+
+def test_the_real_decoder_carried_on_makes_the_same_pcm_as_one_that_never_stopped(tmp_path: Path) -> None:
+    aac = tmp_path / "source.aac"
+    made = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                           "-ac", "1", "-ar", "48000", "-c:a", "aac", "-b:a", "48k", "-f", "adts", str(aac)],
+                          capture_output=True)
+    whole = subprocess.run(AudioDecoder.decoder_cmd(16000), input=aac.read_bytes() if made.returncode == 0 else b"",
+                           capture_output=True)
+    if made.returncode != 0 or whole.returncode != 0 or not whole.stdout:
+        pytest.skip("this ffmpeg can't encode AAC or write raw PCM")
+    data = aac.read_bytes()
+    directory = tmp_path / "s1" / "audio"
+    directory.mkdir(parents=True)
+    (directory / "audio.aac").write_bytes(data[:5000])  # stored before the server died
+    (directory / "audio.pcm").write_bytes(whole.stdout[:12345])  # decoded by then, to the middle of a sample
+    store, decoder = make_audio(tmp_path, decoder=None)
+    put(store, 5000, data[5000:])
+    assert decoder.finish() == "ok"
+    assert decoder.output_path.read_bytes() == whole.stdout
+
+
+def test_the_remuxer_records_its_progress_after_each_chunk(tmp_path: Path) -> None:
+    store, remuxer = make_video(tmp_path)
+    put(store, 0, b"zero")
+    progress = remuxer.directory / RemuxProgress.NAME
+    assert wait_until(lambda: RemuxProgress.read(remuxer.directory) == RemuxProgress(1, 1.0, 4))
+    put(store, 1, b"bad")  # set aside: converted all the same
+    assert wait_until(lambda: RemuxProgress.read(remuxer.directory) == RemuxProgress(2, 1.0, 4))
+    assert remuxer.finish() == "ok"
+    assert not progress.exists()  # every chunk converted: nothing to carry on from
+
+
+def test_the_remuxer_carries_on_from_its_recorded_progress(tmp_path: Path) -> None:
+    calls: list[tuple[bytes, float]] = []
+    directory = tmp_path / "s1" / "video"
+    (directory / "chunks").mkdir(parents=True)
+    # A run that died after appending chunk 2 to video.ts, before recording it, and after
+    # recording chunk 1, before deleting it.
+    (directory / "video.ts").write_bytes(b"c0c1" + b"c2")
+    RemuxProgress(chunks=2, seconds=2.0, size=4).write(directory)
+    (directory / "chunks" / "000001.mp4").write_bytes(b"c1")
+    (directory / "chunks" / "000002.mp4").write_bytes(b"c2")
+    store = VideoUploadStore(directory / "chunks", converted=2)
+    remuxer = VideoRemuxer(store, directory / "video.ts", RemuxProgress.read(directory))
+    remuxer.remux = fake_remux(calls)  # type: ignore[method-assign, assignment]
+    store.open()
+    assert store.received() == 3  # 0 and 1 converted, 2 still stored
+    remuxer.start()
+    put(store, 3, b"c3")
+    assert remuxer.finish() == "ok"
+    assert remuxer.output_path.read_bytes() == b"c0c1c2c3"  # chunk 2 once, though appended twice
+    assert calls == [(b"c2", 2.0), (b"c3", 3.0)]  # its timestamps carrying on
+    assert not (directory / "chunks").exists()  # the converted chunk 1 deleted, with the rest

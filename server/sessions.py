@@ -1,5 +1,6 @@
 import secrets
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,7 +9,7 @@ from typing import Any, Optional, Union
 
 from common.io import done_marker, pcm_to_mp3, ts_to_mp4, write_done, write_json
 from common.log import get_logger
-from server.converters import AudioDecoder, VideoRemuxer
+from server.converters import AudioDecoder, RemuxProgress, VideoRemuxer
 from server.uploads import AudioUploadStore, VideoUploadStore
 
 log = get_logger(__name__)
@@ -21,26 +22,71 @@ _RECORDINGS = ("audio/audio.pcm", "video/video.ts")
 _EXPORTS = {"audio/audio.pcm": "audio/audio.mp3", "video/video.ts": "video/video.mp4"}
 
 
-def abort_unfinished(sessions_dir: Union[str, Path]) -> list[str]:
+def _sessions(sessions_dir: Union[str, Path]) -> list[Path]:
+    """The session directories (those with a session.json) in sessions_dir, by name."""
+    try:
+        directories = sorted(Path(sessions_dir).iterdir())
+    except FileNotFoundError:
+        return []
+    return [directory for directory in directories if (directory / "session.json").is_file()]
+
+
+def _last_change(directory: Path) -> float:
+    """When the session's recordings (or, without any, its session.json) last changed."""
+    paths = [directory / "session.json", directory / "audio" / "audio.aac", directory / "audio" / "audio.pcm",
+             directory / "video" / "video.ts", *(directory / "video" / "chunks").glob("*.mp4")]
+    times = []
+    for path in paths:
+        try:
+            times.append(path.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times, default=0.0)
+
+
+def resumable(sessions_dir: Union[str, Path], window: float, now: Optional[float] = None) -> Optional[Path]:
+    """The session a previous run of the server died recording, to carry on with: the newest
+    session (by when its session.json was written), if neither of its recordings is marked
+    complete and they changed within the last `window` seconds. None if there is none, or if
+    `window` is 0 (never carry on).
+
+    Only the newest can have been recording: starting a session ends the one before. One that
+    has been still for longer than `window` is left to abort_unfinished: the client has given
+    up on it by then, and the services too, if `window` is at most their SESSION_ABANDON_TIMEOUT.
+    """
+    if window <= 0:
+        return None
+    directories = _sessions(sessions_dir)
+    if not directories:
+        return None
+    newest = max(directories, key=lambda directory: (directory / "session.json").stat().st_mtime)
+    if any(done_marker(newest / name).exists() for name in _RECORDINGS):
+        return None
+    still = (time.time() if now is None else now) - _last_change(newest)
+    if still > window:
+        log.info("session %s was left recording by a previous run, but has been still for %.0fs "
+                 "(more than %gs): not carrying on with it", newest.name, still, window)
+        return None
+    return newest
+
+
+def abort_unfinished(sessions_dir: Union[str, Path], keep: Optional[Path] = None) -> list[str]:
     """Marks the recordings a previous run of the server left unfinished complete, as
-    {"status": "aborted"}; returns the ids of the sessions it marked.
+    {"status": "aborted"}, except `keep`'s (the session the server carries on with, see
+    resumable); returns the ids of the sessions it marked.
 
     Called when the server starts, so no session is being recorded: a session (a directory
     with session.json) whose audio.pcm or video.ts has no done marker was cut off by a crash
     or a kill. Without the markers the services would wait for the rest of its recordings
-    until they gave up on it.
+    until they gave up on it. What a cut-off upload or remux left is deleted, `keep`'s too.
     """
     aborted: list[str] = []
-    try:
-        directories = sorted(Path(sessions_dir).iterdir())
-    except FileNotFoundError:
-        return aborted
-    for directory in directories:
-        if not (directory / "session.json").is_file():
-            continue
+    for directory in _sessions(sessions_dir):
         for pattern in ("*/.incoming-*", "video/.remux-*"):  # an upload being received, a chunk being remuxed
             for leftover in directory.glob(pattern):
                 leftover.unlink(missing_ok=True)
+        if keep is not None and directory.resolve() == Path(keep).resolve():
+            continue
         unmarked = [directory / name for name in _RECORDINGS if not done_marker(directory / name).exists()]
         for path in unmarked:
             write_done(path, "aborted")
@@ -75,14 +121,8 @@ def unexported(sessions_dir: Union[str, Path]) -> list[Path]:
     didn't export: cut off by a crash, killed while exporting, or still recording when the
     server was stopped.
     """
-    try:
-        directories = sorted(Path(sessions_dir).iterdir())
-    except FileNotFoundError:
-        return []
     out: list[Path] = []
-    for directory in directories:
-        if not (directory / "session.json").is_file():
-            continue
+    for directory in _sessions(sessions_dir):
         for recording, exported in _EXPORTS.items():
             path = directory / recording
             try:
@@ -114,12 +154,22 @@ class Session:
     """
 
     def __init__(self, session_id: str, path: Path, sampling_rate: int) -> None:
+        """The session at `path`. Its stores and converters carry on from what is on disk: nothing,
+        for a new session; for one a previous run of the server died recording, where that run
+        got to (see server/uploads.py and server/converters.py)."""
         self.id = session_id
         self.path = path
+        progress = RemuxProgress.read(self.video_dir)
         self.audio = AudioUploadStore(self.audio_aac)
-        self.video = VideoUploadStore(self.video_chunks)
+        self.video = VideoUploadStore(self.video_chunks, converted=progress.chunks)
         self.audio_decoder = AudioDecoder(self.audio, self.audio_pcm, sampling_rate)
-        self.video_remuxer = VideoRemuxer(self.video, self.video_ts)
+        self.video_remuxer = VideoRemuxer(self.video, self.video_ts, progress)
+
+    @classmethod
+    def load(cls, path: Union[str, Path], sampling_rate: int) -> "Session":
+        """The session at `path`, made by an earlier run of the server: to carry on with."""
+        path = Path(path)
+        return cls(path.name, path, sampling_rate)
 
     @classmethod
     def create(
@@ -223,16 +273,21 @@ class SessionManager:
     Stopping a session waits for both its converters to finish their output; its recordings are then
     exported (audio.mp3, video.mp4) in the background, one session at a time.
 
-    open() deals with what the last run of the server left: it marks unfinished recordings
-    aborted and exports what wasn't exported. close() stops the active session (waiting for its
-    converters), lets the export under way finish and drops those queued: the next open() exports
-    them.
+    open() deals with what the last run of the server left. If it died recording a session that
+    changed within the last resume_window seconds (resumable), that session is active again: the
+    client's uploads and stop go on as if the server had never gone, from what the server holds
+    (the client uploads from the server's count). The other unfinished recordings are marked
+    aborted, and what wasn't exported is exported. close() stops the active session (waiting for
+    its converters), lets the export under way finish and drops those queued: the next open()
+    exports them.
     """
 
-    def __init__(self, sessions_dir: Union[str, Path], sampling_rate: int, services: list[str]) -> None:
+    def __init__(self, sessions_dir: Union[str, Path], sampling_rate: int, services: list[str],
+                 resume_window: float = 0.0) -> None:
         self.sessions_dir = Path(sessions_dir)
         self._sampling_rate = sampling_rate
         self._services = services  # the services each session.json names
+        self._resume_window = resume_window
         self._active: Optional[Session] = None
         self._lock = threading.Lock()
         self._all: dict[str, Session] = {}  # id -> session, every session of this run
@@ -313,10 +368,30 @@ class SessionManager:
 
     def open(self) -> None:
         """Before any session of this run exists: whatever is unfinished was left by the last run."""
-        abort_unfinished(self.sessions_dir)
+        resumed = resumable(self.sessions_dir, self._resume_window)
+        abort_unfinished(self.sessions_dir, keep=resumed)
+        if resumed is not None:
+            self._resume(resumed)
         for directory in unexported(self.sessions_dir):
             log.info("session %s was not exported by a previous run; exporting it", directory.name)
             self._queue_export(directory, skip_existing=True)
+
+    def _resume(self, directory: Path) -> None:
+        """Makes the session a previous run died recording the active one again."""
+        session = Session.load(directory, self._sampling_rate)
+        with self._lock:
+            self._active = session
+            with self._all_lock:
+                self._all[session.id] = session
+            try:
+                session.start()
+            except Exception:
+                log.exception("could not carry on with session %s; ending it", session.id)
+                self._end_active()
+                return
+        log.warning("session %s was being recorded when the server stopped: carrying on with it, "
+                    "holding %d bytes of audio and %d video chunks", session.id,
+                    session.audio.received(), session.video.received())
 
     def close(self) -> None:
         with self._lock:

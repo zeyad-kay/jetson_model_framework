@@ -25,6 +25,10 @@ class Config:
     monitor: bool = True
     # Audio sample rate (Hz) of the recorded PCM; must match the ASR service's sampling rate.
     sampling_rate: int = 16000
+    # When the server starts after dying while recording a session, it carries on with it if its
+    # recordings changed within this many seconds; 0: never (it is marked aborted). At most
+    # SESSION_ABANDON_TIMEOUT, after which the services have given up on the session.
+    resume_window: float = 1800.0
     # Seconds between heartbeat checks.
     monitor_interval: float = 20.0
     # A service whose heartbeat is older than this many seconds counts as down.
@@ -57,6 +61,7 @@ class Config:
             upload_max_video_bytes=get("SERVER_UPLOAD_MAX_VIDEO_BYTES", int, defaults.upload_max_video_bytes),
             monitor=get("SERVER_MONITOR", parse_bool, defaults.monitor),
             sampling_rate=get("SAMPLING_RATE", int, defaults.sampling_rate),
+            resume_window=get("SERVER_RESUME_WINDOW", float, defaults.resume_window),
             monitor_interval=get("SERVER_MONITOR_INTERVAL", float, defaults.monitor_interval),
             status_timeout=get("SERVER_STATUS_TIMEOUT", float, defaults.status_timeout),
         )
