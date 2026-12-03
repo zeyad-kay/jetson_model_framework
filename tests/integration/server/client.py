@@ -1,6 +1,6 @@
 """The phone app's side of the server's HTTP API: starting and stopping sessions (ServerClient),
-and recording and uploading a session's audio and video. Shared by the mock client
-(tests/e2e/main.py) and the server's integration test (tests/integration/server/main.py).
+and recording and uploading a session's audio and video. Used by the server's integration test
+(tests/integration/server/main.py).
 
 It doubles as a reference client for the API (README, "Client API"). Here ffmpeg plays the app's
 recorders:

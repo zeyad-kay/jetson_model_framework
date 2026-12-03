@@ -222,34 +222,8 @@ services:
     # Host networking, like the server, so the page is reachable at the Jetson's address.
     network_mode: host
 
-  # Test clients, built from tests/Dockerfile. Only started on demand (profile "test").
-  # Mock streaming client (tests/e2e/main.py): streams through the server, e.g.:
-  #   docker compose run --rm e2e_test --mode audio    # or --mode video / --mode both
-  e2e_test:
-    profiles: ["test"]
-    build:
-      context: ./tests
-      dockerfile: Dockerfile
-    image: jetson_model_framework-tests
-    entrypoint: ["python3", "/tests/e2e/main.py"]
-    volumes:
-      # Mounted over the baked-in copy so edits apply without a rebuild.
-      - type: bind
-        source: ./tests/e2e
-        target: /tests/e2e
-        read_only: true
-      # The test media, shared with the integration tests.
-      - type: bind
-        source: ./tests/integration
-        target: /tests/integration
-        read_only: true
-      # Where the client writes its log (tests/integration/testlog.py).
-      - type: bind
-        source: ./logs/tests
-        target: /logs/tests
-    # Host networking so the default --host 127.0.0.1 reaches the server on this machine.
-    network_mode: host
-
+  # Test clients, from the image tests/Dockerfile builds (server_test builds it:
+  # docker compose build server_test). Only started on demand (profile "test").
   # Per-service integration tests: each drives one service on its own, without the server,
   # through a session directory made for that service alone, and checks its output. Needs the service running:
   #   docker compose run --rm asr_test       # asr_service
@@ -292,10 +266,15 @@ services:
     entrypoint: ["python3", "/tests/integration/extraction/main.py"]
 
   # Integration test for the server on its own: drives it like the phone app and checks what it
-  # records. Needs only the server (no GPU, no model services), and no real session in progress:
+  # records. Needs only the server (no GPU, no model services), and no real session in progress.
+  # It kills the server's container twice and starts it again, to test recovery (--no-restart not to):
   #   docker compose up -d server && docker compose run --rm server_test
   server_test:
     <<: *service_test
+    # Builds the image every test service uses.
+    build:
+      context: ./tests
+      dockerfile: Dockerfile
     entrypoint: ["python3", "/tests/integration/server/main.py"]
     # Host networking, like the server: its HTTP port.
     network_mode: host

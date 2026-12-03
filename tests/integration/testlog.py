@@ -1,4 +1,4 @@
-"""Logging for the test clients (integration/*/main.py, e2e/main.py): everything goes to a file.
+"""Logging for the test clients (integration/*/main.py): everything goes to a file.
 
 Each run writes its own file, <log dir>/<name>-<YYYYmmdd-HHMMSS>.log, where the
 log dir is --test-log-dir, else $TEST_LOG_DIR, else logs/tests at the repo root

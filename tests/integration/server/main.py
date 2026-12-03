@@ -6,6 +6,7 @@ Needs only the server running: no GPU and no model services.
 
     docker compose up -d server
     docker compose run --rm server_test
+    docker compose run --rm server_test --no-restart    # without crashing the server
 
 Run it only while no real session is in progress: starting a session ends the one that is
 active. Sessions made by the server name every model service in session.json, so any model
@@ -66,11 +67,22 @@ and not again here. Checks, in order:
                 isn't AAC is marked failed, and an MP4 chunk that can't be read is set aside
                 in video/rejected/, the video going on with the chunks around it
 
-With --restart-after <s>, the recording also tests the server carrying on with a session after a
-crash: that many seconds into the recording, the test kills the server's container (SIGKILL) and
-starts it again, the recording and its uploads going on meanwhile (they retry until it is back).
-The server must say it carried on with the session (its log), and every check after the stop is
-the same, byte for byte and frame for frame: nothing lost, nothing twice.
+The recording also tests the server recovering from two crashes, unless --no-restart. Each
+time, the test kills the server's container (SIGKILL) and starts it again (docker_api.py,
+through the Docker socket docker-compose.yml mounts):
+
+    while recording     --restart-after seconds in (by default, halfway through the shorter
+                        input), the recording and its uploads going on meanwhile (they retry
+                        until the server is back). The server must say it carried on with the
+                        session (its log).
+    while exporting     as soon as the stop's reply is in, while the server exports the session
+                        in the background. The next start must say it found the export
+                        unfinished and exported the session again (its log), and leave no
+                        partial export behind. If the export had already finished when the
+                        server was killed, that check fails: recovery wasn't tested.
+
+Every check after the stop is the same as without the crashes, byte for byte and frame for
+frame: nothing lost, nothing twice.
 
 Output goes to a log file (testlog.py), with ffmpeg's; the exit code says whether every check
 passed. Only the standard library, ffmpeg and ffprobe are used.
@@ -94,7 +106,7 @@ sys.path.insert(0, str(INTEGRATION))
 sys.path.insert(0, str(HERE))  # client.py
 import testlog  # noqa: E402
 from docker_api import DEFAULT_SOCKET, Docker, DockerError  # noqa: E402
-from harness import Checks  # noqa: E402
+from harness import Checks, read_json, read_text  # noqa: E402
 from testlog import fail, log  # noqa: E402
 from client import AudioUploader, ServerClient, VideoUploader, audio_copy_cmd, request, video_copy_cmd  # noqa: E402
 
@@ -107,13 +119,6 @@ GROUND_TRUTH = HERE / "ground_truth"
 EXPECTED = ("audio.aac", "audio.pcm", "audio.mp3", "video.ts", "video.mp4")
 SERVICES = ("asr_service", "llm_extraction_service", "video_service")
 SAMPLING_RATE = 16000  # the server's default SAMPLING_RATE
-
-
-def read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
 
 
 def probe(path: Path) -> tuple[Optional[float], Optional[str]]:
@@ -214,20 +219,20 @@ def check_bytes(path: Path, truth: Path, checks: Checks, bytes_per_second: Optio
                  f"{len(got)} bytes, expected {len(expected)}")
 
 
-def record(args: argparse.Namespace, cmd: list[str], what: str) -> subprocess.Popen[bytes]:
+def record(cmd: list[str], what: str) -> subprocess.Popen[bytes]:
     log.info("recording %s: %s", what, shlex.join(cmd))
     return subprocess.Popen(cmd, stderr=testlog.stream())
 
 
-def record_audio(args: argparse.Namespace, out: Path, realtime: bool = True) -> subprocess.Popen[bytes]:
-    """Starts replaying the input audio to `out` as the app records (AAC, ADTS, growing)."""
-    return record(args, audio_copy_cmd(args.ffmpeg, args.audio_file, out, realtime), "audio")
+def record_audio(args: argparse.Namespace, out: Path) -> subprocess.Popen[bytes]:
+    """Starts replaying the input audio to `out` as the app records (AAC, ADTS, growing), in real time."""
+    return record(audio_copy_cmd(args.ffmpeg, args.audio_file, out), "audio")
 
 
 def record_video(args: argparse.Namespace, out_dir: Path, realtime: bool = True) -> subprocess.Popen[bytes]:
     """Starts replaying the input video to MP4 chunks in out_dir, as the app records."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    return record(args, video_copy_cmd(args.ffmpeg, args.video_file, out_dir, args.chunk_seconds, realtime), "video")
+    return record(video_copy_cmd(args.ffmpeg, args.video_file, out_dir, args.chunk_seconds, realtime), "video")
 
 
 def start(client: ServerClient, args: argparse.Namespace) -> tuple[str, Path, dict[str, Any]]:
@@ -250,8 +255,8 @@ def check_started(client: ServerClient, session_id: str, session_dir: Path, repl
     checks.check(urls == (f"{base}/audio", f"{base}/video"),
                  f"the session's upload URLs are at the address the server was reached at: {urls}")
     services = reply.get("services")
-    named = cast(dict[str, Any], services) if isinstance(services, dict) else {}
-    checks.check(set(named) == set(SERVICES), f"the start's reply names the configured services: {services}")
+    configured = cast(dict[str, Any], services) if isinstance(services, dict) else {}
+    checks.check(set(configured) == set(SERVICES), f"the start's reply names the configured services: {services}")
     info = read_json(session_dir / "session.json")
     listed = cast(dict[str, Any], info).get("services") if isinstance(info, dict) else None
     checks.check(listed == list(SERVICES), f"session.json is on the sessions volume and names them: {info}")
@@ -284,9 +289,9 @@ def check_marked(session_dir: Path, checks: Checks) -> None:
 
 
 def restart_server(args: argparse.Namespace, recording: Callable[[], bool], result: list[tuple[bool, str]]) -> None:
-    """--restart-after: kills the server's container as a crash would (SIGKILL) that many seconds
-    into the recording, and starts it again, the recording and its uploads going on meanwhile
-    (the uploaders retry until it is back). Puts (ok, message) in `result`."""
+    """Kills the server's container as a crash would (SIGKILL) --restart-after seconds into the
+    recording, and starts it again, the recording and its uploads going on meanwhile (the
+    uploaders retry until it is back). Puts (ok, message) in `result`."""
     time.sleep(args.restart_after)
     if not recording():
         result.append((False, f"the recording had ended before the server was to be killed: use a smaller "
@@ -302,17 +307,59 @@ def restart_server(args: argparse.Namespace, recording: Callable[[], bool], resu
     result.append((True, f"the server was killed {args.restart_after:g}s into the recording and started again"))
 
 
+def logged(args: argparse.Namespace, text: str) -> Optional[str]:
+    """The line of the server's log that holds `text`, without its timestamp and level; None if
+    there is none. The server writes its log anew at each start, so this is the running server's."""
+    line = next((line for line in read_text(args.server_log).splitlines() if text in line), None)
+    return line.split("] ", 1)[-1] if line else None
+
+
 def check_resumed(args: argparse.Namespace, session_id: str, checks: Checks) -> None:
-    """The server, started again, carried on with the session (server/sessions.py, its log is
-    written anew at each start)."""
-    try:
-        text = args.server_log.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
-    line = next((line for line in text.splitlines()
-                 if f"session {session_id} was being recorded when the server stopped" in line), None)
-    checks.check(line is not None, f"the server carried on with the session: {line.split(' WARNING ')[-1]}"
+    """The server, started again, carried on with the session (server/sessions.py, resumable)."""
+    line = logged(args, f"session {session_id} was being recorded when the server stopped")
+    checks.check(line is not None, f"the server carried on with the session: {line}"
                  if line else f"the server's log ({args.server_log}) doesn't say it carried on with the session")
+
+
+def wait_for_server(client: ServerClient, timeout: float) -> bool:
+    """Waits until the server answers, up to `timeout` seconds; True if it does."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            request("GET", client.base_url, timeout=5)
+            return True
+        except OSError:
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.5)
+
+
+def crash_while_exporting(args: argparse.Namespace, client: ServerClient, checks: Checks) -> None:
+    """Kills the server's container as a crash would (SIGKILL) as soon as the stop's reply is
+    in, while it exports the session in the background, and starts it again; waits until it
+    answers. The next start must export what the killed one didn't (check_export_recovered)."""
+    log.info("killing the server (container %s) while it exports, then starting it again",
+             args.server_container[:12])
+    try:
+        Docker(args.docker_socket).kill_and_start(args.server_container)
+    except DockerError as exc:
+        checks.check(False, f"couldn't restart the server after the stop: {exc}")
+        return
+    checks.check(wait_for_server(client, args.timeout),
+                 "the server was killed as soon as the stop's reply was in, and is back")
+
+
+def check_export_recovered(args: argparse.Namespace, session_id: str, session_dir: Path, checks: Checks) -> None:
+    """Once the exports are there: the server, started again after crash_while_exporting, found
+    the session's export unfinished and exported it again (server/sessions.py, unexported), and
+    no partial export is left (common/io.py writes each to <stem>.tmp<suffix> first)."""
+    line = logged(args, f"session {session_id} was not exported by a previous run")
+    checks.check(line is not None, f"the server exported the session again after the crash: {line}" if line else
+                 f"the server's log ({args.server_log}) doesn't say it exported the session again: it had "
+                 "exported it before it was killed, so recovering an export wasn't tested")
+    partial = [named(path) for path in (session_dir / "audio" / "audio.tmp.mp3", session_dir / "video" / "video.tmp.mp4")
+               if path.exists()]
+    checks.check(not partial, f"no partial export is left behind {partial or ''}")
 
 
 def check_recording(args: argparse.Namespace, client: ServerClient, checks: Checks) -> None:
@@ -336,14 +383,14 @@ def check_recording(args: argparse.Namespace, client: ServerClient, checks: Chec
     threads = [threading.Thread(target=follow, args=(audio, audio_recorder)),
                threading.Thread(target=follow, args=(video, video_recorder))]
     restarted: list[tuple[bool, str]] = []
-    if args.restart_after is not None:
-        threads.append(threading.Thread(target=restart_server, daemon=True,
-                                        args=(args, lambda: audio_recorder.poll() is None, restarted)))
+    if args.restart:
+        recording = lambda: audio_recorder.poll() is None or video_recorder.poll() is None  # noqa: E731
+        threads.append(threading.Thread(target=restart_server, daemon=True, args=(args, recording, restarted)))
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    if args.restart_after is not None:
+    if args.restart:
         if checks.check(*(restarted[0] if restarted else (False, "the server wasn't restarted"))):
             check_resumed(args, session_id, checks)
     checks.check(not errors and audio_recorder.returncode == video_recorder.returncode == 0,
@@ -351,7 +398,9 @@ def check_recording(args: argparse.Namespace, client: ServerClient, checks: Chec
 
     size, chunks = aac.stat().st_size, video.finished()
     reply = stop(client, session_id, checks)
-    stopped = time.monotonic()
+    if args.restart:
+        crash_while_exporting(args, client, checks)
+    exporting = time.monotonic()  # since the stop's reply, or since the server is back
     checks.check(reply.get("audio_received") == size and reply.get("video_received") == len(chunks),
                  f"the stop says the server holds all {size} bytes of audio and {len(chunks)} video chunks: {reply}")
 
@@ -361,9 +410,12 @@ def check_recording(args: argparse.Namespace, client: ServerClient, checks: Chec
     check_bytes(audio_dir / "audio.pcm", truth / "audio.pcm", checks, bytes_per_second=2 * SAMPLING_RATE)
     check_frames(args.ffmpeg, video_dir / "video.ts", truth / "video.ts", checks)
 
-    waited = wait_for_files([audio_dir / "audio.mp3", video_dir / "video.mp4"], args.timeout, stopped)
-    checks.check(waited >= 0, f"the recordings were exported in the background, by {waited:.1f}s after the stop's reply"
-                 if waited >= 0 else f"the recordings weren't exported within {args.timeout:g}s")
+    waited = wait_for_files([audio_dir / "audio.mp3", video_dir / "video.mp4"], args.timeout, exporting)
+    since = "the server was back" if args.restart else "the stop's reply"
+    checks.check(waited >= 0, f"the recordings were exported in the background, by {waited:.1f}s after {since}"
+                 if waited >= 0 else f"the recordings weren't exported within {args.timeout:g}s of {since}")
+    if args.restart:
+        check_export_recovered(args, session_id, session_dir, checks)
     check_bytes(audio_dir / "audio.mp3", truth / "audio.mp3", checks)
     check_frames(args.ffmpeg, video_dir / "video.mp4", truth / "video.mp4", checks)
 
@@ -421,16 +473,18 @@ def main() -> None:
                         help="seconds to wait for a reply, and for the exports (default: 60)")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="ffmpeg binary to record with (default: ffmpeg)")
     parser.add_argument("--restart-after", type=float, metavar="SECONDS",
-                        help="test the server carrying on with a session after a crash: kill its container "
-                             "(SIGKILL) this many seconds into the recording and start it again; the checks "
-                             "after the stop are the same. Needs the Docker socket (docker-compose.yml)")
+                        help="when to crash the server while recording: this many seconds in (default: "
+                             "halfway through the shorter input)")
+    parser.add_argument("--no-restart", action="store_true",
+                        help="don't crash the server: no kill while recording, nor while exporting")
     parser.add_argument("--docker-socket", default=DEFAULT_SOCKET,
-                        help=f"the Docker socket, for --restart-after (default: {DEFAULT_SOCKET})")
+                        help=f"the Docker socket, to crash the server (default: {DEFAULT_SOCKET})")
     parser.add_argument("--server-log", type=Path, default=Path("/logs/server.log"),
-                        help="the server's log, for --restart-after (default: /logs/server.log)")
+                        help="the server's log, which says how it recovered (default: /logs/server.log)")
     testlog.add_args(parser)
     args = parser.parse_args()
     testlog.setup("server", args.test_log_dir)
+    durations: list[Optional[float]] = []
     for path, codec in ((args.audio_file, "aac"), (args.video_file, "h264")):
         if not path.is_file():
             fail(f"no such file: {path} (see this test's docstring to make it)")
@@ -439,6 +493,7 @@ def main() -> None:
             fail(f"{path} is {found}, not {codec}: the inputs are media already encoded as the app does")
         if path == args.video_file and (duration or 0) < 2 * args.chunk_seconds:
             fail(f"{path} is {duration}s long: check_unreadable needs two chunks of --chunk-seconds")
+        durations.append(duration)
     for name in EXPECTED:
         if not (args.ground_truth / name).is_file():
             fail(f"no such file: {args.ground_truth / name} (see this test's docstring to make it)")
@@ -447,11 +502,16 @@ def main() -> None:
             fail(f"{path} isn't {args.ground_truth / name}: the ground truth is for other inputs")
     if not args.sessions_dir.is_dir():
         fail(f"no such directory: {args.sessions_dir}")
-    if args.restart_after is not None:
+    args.restart = not args.no_restart
+    if args.restart:
+        if args.restart_after is None:
+            if None in durations:
+                fail("the inputs' durations are unknown: give --restart-after, or --no-restart")
+            args.restart_after = round(min(cast(list[float], durations)) / 2)
         try:
             args.server_container = Docker(args.docker_socket).compose_container("server")
         except DockerError as exc:
-            fail(f"--restart-after needs the server's container, through the Docker socket: {exc}")
+            fail(f"crashing the server needs its container, through the Docker socket: {exc} (--no-restart not to)")
 
     checks = Checks()
     work_dir = tempfile.TemporaryDirectory(prefix="server_test-")  # the recordings, as the app keeps them

@@ -27,8 +27,8 @@ VIDEO = HERE / "inputs" / "video.mp4"
 def ffmpeg_cmd(ffmpeg: str, video: Path) -> list[str]:
     """Encodes `video`'s first video stream at its native rate (-re) to H.264 MPEG-TS on stdout.
 
-    Like the e2e client, a keyframe every second and no B-frames, so the
-    stream matches what the phone publishes and the server copies to video.ts.
+    A keyframe every second and no B-frames, so the stream is H.264 in MPEG-TS
+    like what the server writes to video.ts.
     The audio track is dropped.
     """
     return [
