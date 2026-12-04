@@ -36,6 +36,7 @@ services:
     network_mode: host
 
   asr_service:
+    privileged: true
     build:
       context: .
       dockerfile: asr_service/Dockerfile
@@ -46,6 +47,8 @@ services:
       - path: .env
         required: true
     environment:
+      # The MIG instance to run on, from the shell docker compose is run in (see run.sh).
+      CUDA_VISIBLE_DEVICES: ${MIG_1G}
       # Torch's pip cuDNN (9.20) mixes with the host-injected one (9.21) and fails with
       # SUBLIBRARY_VERSION_MISMATCH; put the system copy first so only it is loaded.
       LD_LIBRARY_PATH: /usr/lib/aarch64-linux-gnu:/usr/local/cuda/compat/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
@@ -86,6 +89,7 @@ services:
         target: /root/.cache/huggingface
 
   llm_extraction_service:
+    privileged: true
     build:
       context: .
       dockerfile: llm_extraction_service/Dockerfile
@@ -94,6 +98,8 @@ services:
       - path: .env
         required: true
     environment:
+      # The MIG instance to run on, from the shell docker compose is run in (see run.sh).
+      CUDA_VISIBLE_DEVICES: ${MIG_2G}
       # Torch's pip cuDNN (9.20) mixes with the host-injected one (9.21) and fails with
       # SUBLIBRARY_VERSION_MISMATCH; put the system copy first so only it is loaded.
       LD_LIBRARY_PATH: /usr/lib/aarch64-linux-gnu:/usr/local/cuda/compat/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
@@ -123,6 +129,7 @@ services:
         target: /root/.cache/huggingface
 
   video_service:
+    privileged: true
     build:
       context: .
       dockerfile: video_service/Dockerfile
@@ -131,6 +138,8 @@ services:
       - path: .env
         required: true
     environment:
+      # The MIG instance to run on, from the shell docker compose is run in (see run.sh).
+      CUDA_VISIBLE_DEVICES: ${MIG_1G}
       # Torch's pip cuDNN (9.20) mixes with the host-injected one (9.21) and fails with
       # SUBLIBRARY_VERSION_MISMATCH; put the system copy first so only it is loaded.
       LD_LIBRARY_PATH: /usr/lib/aarch64-linux-gnu:/usr/local/cuda/compat/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
