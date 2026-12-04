@@ -25,14 +25,15 @@ Then it logs a score that never fails the test. It compares all the extracted it
 with extraction/ground_truth/<category>.json, which holds records like the service's
 (segment numbers follow inputs/segments.json), and medications by administration, from
 ground_truth/medication_administrations.json (schema.merge_medications of its
-medications.json), as the service writes them: an item matches when a quote of each
-says the same thing (their words overlap, Jaccard >= 0.5, or the shorter quote lies 80%
-inside the longer: the ground truth often quotes the whole sentence where the model
-quotes the phrase; a shorter quote of under 4 words only so between items of the same
-kind), or, where either has no quotes, when the kind is the same. The score counts coverage, not one-to-one matches: per
-category, the ground-truth items some extracted item matches (recall), the extracted
-items that match some ground-truth item (precision), and how often a matched pair
-agrees on the kind (KIND_FIELDS: the entity, a medication's standard name, an
+medications.json), as the service writes them. Items are paired one to one, best
+candidates first: two items can pair when a quote of each says the same thing (their words
+overlap, Jaccard >= 0.5, or the shorter quote lies 80% inside the longer: the ground truth
+often quotes the whole sentence where the model quotes the phrase; a shorter quote of under
+4 words only so between items of the same kind) at about the same time (the quotes' spans,
+estimated from their times and lengths, overlap: the same words said at another moment are
+another mention), or, where either has no quotes, when the kind is the same. Per category,
+the score counts the ground-truth items paired (recall), the extracted items paired
+(precision), and how often a pair agrees on the kind (KIND_FIELDS: the entity, a medication's standard name, an
 intervention's category) and on the value (vital signs, demographics: their numbers,
 or for sex its words; medications: the dose, each administration's merged state, with
 the quotes of all its actions). Empty items are ignored. Unparseable replies
@@ -84,6 +85,15 @@ CATEGORIES: tuple[str, ...] = ("medications", "interventions", "vital_signs", "m
 QUOTE_MATCH = 0.5
 QUOTE_CONTAINED = 0.8
 QUOTE_CONTAINED_WORDS = 4
+# Two quotes are also only the same mention when they were said at about the same time: their
+# spans overlap, each running from its time (where it starts in the transcript) for
+# QUOTE_SECONDS_PER_WORD a word, widened by QUOTE_TIME_SLACK on either side. Without this, quotes
+# of different moments that share their phrasing match ("Roc 100 milligrams IV push." and
+# "Ketamine 100 milligrams IV push, go ahead.", 80 s apart). The span is a generous estimate,
+# since a tight quote can start well into a long one ("Sugar's 5.6" 19 s into a 31-word list
+# of vitals).
+QUOTE_SECONDS_PER_WORD = 0.7
+QUOTE_TIME_SLACK = 5.0
 # The field naming each category's kind of item, compared for matched items and preferred when
 # matching: the entity, except where it is free text and another field is the fixed one.
 KIND_FIELDS = {"medications": "standard_name", "interventions": "category"}
@@ -179,22 +189,42 @@ def words(text: Any) -> frozenset[str]:
     return frozenset(re.findall(r"[a-z0-9]+", str(text or "").lower()))
 
 
-def quote_overlap(a: dict, b: dict, category: str = "") -> float | None:
-    """The best word overlap (Jaccard) among the pairs of a quote of item a and a quote of item b
-    that count as the same mention (see QUOTE_MATCH); None if no pair does."""
+def quote_span(quote: Any) -> tuple[float, float] | None:
+    """When a quote was said, widened by QUOTE_TIME_SLACK (see QUOTE_SECONDS_PER_WORD); None if it
+    has no time."""
+    t = quote.get("time") if isinstance(quote, dict) else None
+    if isinstance(t, bool) or not isinstance(t, (int, float)):
+        return None
+    return t - QUOTE_TIME_SLACK, t + len(words(quote.get("text"))) * QUOTE_SECONDS_PER_WORD + QUOTE_TIME_SLACK
+
+
+def quote_match(a: dict, b: dict, category: str = "") -> tuple[float, float] | None:
+    """How well item a's and item b's quotes say the same: among the pairs of a quote of a and a
+    quote of b that count as the same mention (their words, see QUOTE_MATCH, and their times, see
+    QUOTE_SECONDS_PER_WORD), the best word overlap (Jaccard) and the smallest gap between their
+    times (inf where a quote has no time); None if no pair does."""
     same_kind = bool(name(a, category)) and name(a, category) == name(b, category)
     best = None
-    for qa in quotes(a):
-        wa = words(qa)
-        for qb in quotes(b):
-            wb = words(qb)
+    for qa in a.get("quotes") or []:
+        wa = words(qa.get("text") if isinstance(qa, dict) else qa)
+        for qb in b.get("quotes") or []:
+            wb = words(qb.get("text") if isinstance(qb, dict) else qb)
             if not (wa and wb):
                 continue
             shared, shorter = len(wa & wb), min(len(wa), len(wb))
             jaccard = shared / len(wa | wb)
             contained = shared / shorter >= QUOTE_CONTAINED and (shorter >= QUOTE_CONTAINED_WORDS or same_kind)
-            if jaccard >= QUOTE_MATCH or contained:
-                best = jaccard if best is None else max(best, jaccard)
+            if not (jaccard >= QUOTE_MATCH or contained):
+                continue
+            sa, sb = quote_span(qa), quote_span(qb)
+            if sa is not None and sb is not None:
+                if sa[1] < sb[0] or sb[1] < sa[0]:
+                    continue  # said at different times
+                gap = abs(qa["time"] - qb["time"])
+            else:
+                gap = float("inf")
+            if best is None or (jaccard, -gap) > (best[0], -best[1]):
+                best = (jaccard, gap)
     return best
 
 
@@ -212,17 +242,38 @@ def scorable(item: dict, category: str = "") -> bool:
     return bool(name(item, category) or has_quotes(item))
 
 
-def best_match(item: dict, pool: list[dict], category: str = "") -> dict | None:
-    """The item of pool with a quote saying the same as one of item's (see quote_overlap),
-    preferring one of the same kind (one utterance often gives several items, e.g. a set of
-    vitals), then the largest overlap; where either has no quotes, one of the same kind
-    instead. None if there is none."""
-    kind = name(item, category)
-    candidates = [((kind == name(p, category), overlap), i) for i, p in enumerate(pool)
-                  if (overlap := quote_overlap(item, p, category)) is not None]
-    if candidates:
-        return pool[max(candidates)[1]]
-    return next((p for p in pool if not (has_quotes(item) and has_quotes(p)) and kind and kind == name(p, category)), None)
+def match(truth: list[dict], extracted: list[dict], category: str = "") -> list[tuple[dict, dict]]:
+    """Pairs ground-truth items with extracted items, one to one: each item is in at most one
+    pair. Items pair when a quote of each says the same thing at about the same time (see
+    quote_match). The candidate pairs are taken best first: the same kind first (one utterance
+    often gives several items, e.g. a set of vitals, all quoting it), then the largest word
+    overlap, then the closest times, then the items' order. Then the items left over pair by kind
+    where either has no quotes, in order."""
+    candidates = []
+    for i, t in enumerate(truth):
+        kind = name(t, category)
+        for j, e in enumerate(extracted):
+            m = quote_match(t, e, category)
+            if m is not None:
+                same_kind = bool(kind) and kind == name(e, category)
+                candidates.append(((not same_kind, -m[0], m[1], i, j), i, j))
+    candidates.sort()
+    paired: dict[int, int] = {}
+    used: set[int] = set()
+    for _, i, j in candidates:
+        if i not in paired and j not in used:
+            paired[i] = j
+            used.add(j)
+    for i, t in enumerate(truth):
+        kind = name(t, category)
+        if i in paired or not kind:
+            continue
+        for j, e in enumerate(extracted):
+            if j not in used and not (has_quotes(t) and has_quotes(e)) and kind == name(e, category):
+                paired[i] = j
+                used.add(j)
+                break
+    return [(truth[i], extracted[j]) for i, j in sorted(paired.items())]
 
 
 def same(a: dict, b: dict, fields: tuple[str, ...]) -> bool:
@@ -235,9 +286,9 @@ def score(extractions: dict, truth_dir: Path) -> dict | None:
     records like the service's), and returns it as the metrics (see metrics()); None if there
     is no ground truth.
 
-    This counts coverage rather than one-to-one matches: a ground-truth item is found when some
-    extracted item overlaps it, and an extracted item is supported when it overlaps some
-    ground-truth item. Entity and value agreement compare each found item with its best match.
+    Items are matched one to one (see match()): a ground-truth item is found, and an extracted
+    item supported, when it is in a pair, so found and supported are the same count. Kind and
+    value agreement compare the items of each pair.
     """
     if not any((truth_dir / f"{c}.json").is_file() for c in CATEGORIES):
         log.info(f"score: no ground truth in {truth_dir}")
@@ -247,12 +298,12 @@ def score(extractions: dict, truth_dir: Path) -> dict | None:
     for c in CATEGORIES:
         t = [it for it in extracted(truth, c) if scorable(it, c)]
         g = [it for it in extracted(extractions, c) if scorable(it, c)]
-        pairs = [(it, m) for it in t if (m := best_match(it, g, c)) is not None]
+        pairs = match(t, g, c)
         counts[c] = {
             "truth": len(t),
             "found": len(pairs),
             "extracted": len(g),
-            "supported": sum(best_match(it, t, c) is not None for it in g),
+            "supported": len(pairs),
             "same_kind": sum(name(a, c) == name(b, c) for a, b in pairs),
             "same_value": sum(same(a, b, VALUE_FIELDS[c]) for a, b in pairs) if c in VALUE_FIELDS else None,
         }
@@ -265,9 +316,10 @@ def score(extractions: dict, truth_dir: Path) -> dict | None:
         log.info(f"  {c:<20} {m['truth']:>5} {m['found']:>5} {m['extracted']:>5} {m['supported']:>5}"
                  f" {fmt(m['precision']):>5} {fmt(m['recall']):>6} {fmt(m['f1']):>5}"
                  f" {fmt(m['kind_agreement']):>5} {fmt(m['value_agreement']):>6}")
-    log.info("  (found: truth items some extracted item overlaps; extr: extracted items; suppd: extracted"
-             " items that overlap some truth item; prec: suppd / extr, recall: found / truth; kind, value: share of found items"
-             " whose best match agrees on the kind (entity; medications: standard name; interventions: category), and on the value)")
+    log.info("  (items are paired one to one by quotes saying the same at about the same time; found: truth items"
+             " paired; extr: extracted items; suppd: extracted items paired (= found); prec: suppd / extr, recall:"
+             " found / truth; kind, value: share of pairs that agree on the kind (entity; medications: standard name;"
+             " interventions: category), and on the value)")
     return result
 
 
